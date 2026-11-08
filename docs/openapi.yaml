@@ -1,0 +1,1630 @@
+openapi: 3.0.3
+info:
+  title: Phone and TV Control API
+  version: 1.11.0
+  description: |
+    Screen capture and explicit remote-control API for an Android device.
+    All responses close the HTTP connection. Frame images retain the newest six
+    frames; action coordinates retain the newest 128 frame references separately.
+    Display changes or stopping projection invalidate those references.
+    JSON request bodies are decoded as UTF-8, including when no charset is supplied.
+    Start with GET /api/v1/guide for the AI operating guide and live device state.
+    One APK detects phone or TV at runtime. The ordinary APK uses accessibility.
+    An ADB-started standalone shell backend supports UiAutomation, native DPAD
+    and touch input on API 22+, and survives stopping the ordinary app.
+    The HTTP control service can run without screen capture consent.
+    Server-side action wait timeouts and interrupted request threads cancel
+    actions that have not started. Already-started effects may remain; observe
+    the UI, screen or drag state before retrying. Client-side read timeouts or
+    disconnections alone do not imply server cancellation.
+externalDocs:
+  description: AI operating guide with current device and runtime context.
+  url: /api/v1/guide
+servers:
+  - url: /
+    description: Same origin as the requested guide or OpenAPI URL, including IPv6 brackets and port.
+  - url: http://127.0.0.1:19080
+    description: Mac access through adb forward
+paths:
+  /api/v1/guide:
+    get:
+      operationId: getAiGuide
+      summary: Read the AI operating guide and this device's current capabilities.
+      description: |
+        Returns a self-contained UTF-8 Markdown guide with a live JSON context
+        block: observation time, manufacturer/model, Android version/API level,
+        running service code version, and runtime state from the same
+        implementation as GET /api/v1/status. No accessibility or capture permission
+        is required to read the guide. Does not trigger any device action.
+        In adb_shell mode the app version fields describe the staged CLASSPATH
+        APK's BuildConfig, not necessarily the installed ordinary app version.
+        Use the origin of the requested guide URL as the API base URL and resolve
+        all guide paths against it; no public hostname or caller Host header is
+        inserted into the guide. Runtime state is a read-time observation.
+        Includes app discovery, launch/read/wait/tap/swipe/drag/text/global examples,
+        coordinate mapping, action deduplication, error recovery, screenshot
+        verification, and capability limits. Exact schemas are in openapi.yaml.
+        TV devices receive a TV-specific guide with Leanback app discovery,
+        node actions, input-focus navigation, and native-key limitations.
+      responses:
+        "200":
+          description: AI operating manual with current device and runtime context.
+          content:
+            text/markdown:
+              schema:
+                type: string
+        "404":
+          $ref: "#/components/responses/Problem"
+  /api/v1/openapi.yaml:
+    get:
+      operationId: getOpenApi
+      summary: Read the complete OpenAPI contract for the running service version.
+      responses:
+        "200":
+          description: OpenAPI 3.0 document.
+          content:
+            application/yaml:
+              schema:
+                type: string
+        "404":
+          $ref: "#/components/responses/Problem"
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, service, time]
+                properties:
+                  ok:
+                    type: boolean
+                  service:
+                    type: string
+                  time:
+                    type: string
+                    format: date-time
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      responses:
+        "200":
+          description: Runtime and permission state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+  /api/v1/ui:
+    get:
+      operationId: getUi
+      summary: Read the current foreground window's accessibility controls.
+      description: |
+        Requires uiAvailable in GET /api/v1/status; screen capture is not required.
+        Selects the focused non-keyboard window, then the active non-keyboard window,
+        falling back to rootInActiveWindow only if neither exists. System dialogs
+        can therefore replace the foreground app. Does not include the IME tree.
+        Returns the root and visible informative or actionable nodes. parentId is
+        the nearest retained ancestor; id is a tree path local to this observation.
+        snapshotId identifies an observation, not a persistent page or action target.
+        Bounds and screen dimensions use physical screen pixels. To tap a node
+        using the existing action API, get a current frameId and normalize its
+        center as x = px / (screen.width - 1), y = py / (screen.height - 1);
+        reobserve if the page or orientation changes.
+        The UI observation and screenshot are separate reads and are not atomic.
+        Password text and contentDescription are null. On API 26+, an empty editable
+        input exposes empty text with its hint separated into hintText. Below API 26,
+        hintText is null and Android may expose the hint as text.
+        Apps may expose incomplete accessibility trees or resource IDs.
+        The scan is capped at 500 returned nodes, 2000 visited nodes, and depth 50.
+        truncated marks a scan limit or an unreadable child. Visibility filtering
+        still applies when truncated is false; custom or inaccessible controls
+        cannot be inferred from this response.
+      responses:
+        "200":
+          description: A fresh foreground UI observation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UiSnapshot"
+        "503":
+          description: |
+            accessibility_unavailable, window_content_unavailable,
+            window_unavailable, ui_read_timeout, or ui_read_interrupted.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/ui/wait:
+    post:
+      operationId: waitForUi
+      summary: Wait for page conditions and return the matching UI observation.
+      description: |
+        Read-only: no requestId, action queue, or action deduplication.
+        All supplied top-level conditions must match the same observation.
+        All node selectors must match the same visible returned node.
+        Strings match exactly and case-sensitively except textContains, which
+        matches a case-sensitive substring. Boolean selectors include false.
+        node.present defaults to true; false waits for no matching returned node.
+        focusedEditable tests whether an enabled, editable node has input focus.
+        Negative conditions do not match a truncated scan, or an unavailable window.
+        Conditions describe the exposed accessibility tree, not hidden or custom UI.
+        Rechecks after accessibility changes, coalesced by 50 ms, with a 200 ms
+        fallback. Checks share one observation across pending waits. No scans run
+        in the background without pending requests. At most 16 waits run at once.
+        The request stays open while waiting; concurrent actions are unaffected.
+        timeoutMs defaults to 5000 and ranges from 0 to 30000; 0 checks once.
+        A transient missing window is retried until timeout. Disconnection or
+        missing window-content permission fails immediately with 503.
+        On match, returns 200 with matched true and the matching ui. On timeout,
+        returns 408 with matched false and the last readable ui, or null if none
+        was readable. observedAt identifies the age of this last observation.
+        A match is a point-in-time observation, not a guarantee of page stability.
+        Client read timeout should exceed timeoutMs by at least 3000 ms plus
+        network overhead. HTTP response connections are still closed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UiWaitRequest"
+            examples:
+              appReady:
+                value:
+                  packageName: com.tencent.mobileqq
+                  node:
+                    contentDescription: 搜索框
+                  timeoutMs: 5000
+              inputFocused:
+                value:
+                  packageName: com.taobao.taobao
+                  focusedEditable: true
+                  timeoutMs: 3000
+              loadingGone:
+                value:
+                  node:
+                    textContains: 加载中
+                    present: false
+                  timeoutMs: 10000
+      responses:
+        "200":
+          description: All supplied conditions matched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UiWaitResult"
+        "408":
+          description: Conditions did not match before timeout; matched is false.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UiWaitResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "503":
+          description: |
+            accessibility_unavailable, window_content_unavailable, ui_wait_busy,
+            ui_read_timeout, or ui_read_interrupted.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/apps:
+    get:
+      operationId: listLaunchableApps
+      summary: Get the complete app launch catalog; query filtering is optional.
+      description: |
+        Without query, return all currently enabled apps with a launcher activity
+        visible to this service, including each app's launch API template and
+        resolved Android launch Intent. Returns one entry per package.
+        Copy launch.body, add a new unique requestId listed in launch.requiredFields,
+        and POST it to launch.path. Launching resolves the current Intent again,
+        using the same resolver as the catalog.
+        The optional query matches the launcher label or package name, ignoring case.
+        This catalogs standard app entry points; it does not enumerate arbitrary
+        Deep Links, private activities, or every page inside an app.
+        On TV, unions LEANBACK_LAUNCHER and LAUNCHER entries and resolves a
+        Leanback launch Intent first, falling back to the standard launch Intent.
+      parameters:
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+          example: 微信
+      responses:
+        "200":
+          description: Complete launch catalog, or matching apps if query is provided.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppList"
+  /api/v1/screen/latest:
+    get:
+      operationId: getLatestFrame
+      responses:
+        "200":
+          description: Metadata for the newest retained frame.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Frame"
+        "503":
+          $ref: "#/components/responses/Problem"
+  /api/v1/screen/latest.jpg:
+    get:
+      operationId: getLatestFrameImage
+      description: |
+        Obtain a JPEG and its matching Frame metadata in one request.
+        X-Frame-Metadata contains a JSON-encoded Frame object.
+        Send the previous ETag as If-None-Match to avoid downloading an unchanged frame.
+        Latest-frame requests trigger one fresh capture and wait up to 3 seconds.
+        Concurrent requests are coalesced, and a frame within frameIntervalMs may
+        be reused. With no requests, phone MediaProjection detaches its output and
+        Shell capture blocks without an idle heartbeat. Status, health, UI reads,
+        and ordinary actions do not trigger capture.
+      parameters:
+        - name: If-None-Match
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/FrameImage"
+        "304":
+          description: The latest frame matches If-None-Match; no response body.
+          headers:
+            ETag:
+              schema:
+                type: string
+        "503":
+          $ref: "#/components/responses/Problem"
+  /api/v1/frames/{frameId}.jpg:
+    get:
+      operationId: getFrameImage
+      parameters:
+        - $ref: "#/components/parameters/FrameId"
+      responses:
+        "200":
+          $ref: "#/components/responses/FrameImage"
+        "404":
+          $ref: "#/components/responses/Problem"
+  /api/v1/config/capture:
+    get:
+      operationId: getCaptureConfig
+      responses:
+        "200":
+          description: Current screen capture configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaptureConfig"
+    post:
+      operationId: updateCaptureConfig
+      description: Update either or both settings; omitted settings retain their current value.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CaptureConfigRequest"
+      responses:
+        "200":
+          description: Updated screen capture configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaptureConfig"
+        "400":
+          $ref: "#/components/responses/Problem"
+  /api/v1/actions/tap:
+    post:
+      operationId: tap
+      description: Accessibility requires API 24+; adb_shell supports API 22+. Shell input returns 202; verify the page.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TapRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "202":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/actions/swipe:
+    post:
+      operationId: swipe
+      description: Accessibility requires API 24+; adb_shell supports API 22+. Shell input returns 202; verify the page.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SwipeRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "202":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/actions/node:
+    post:
+      operationId: performNodeAction
+      summary: Select a fresh foreground control and click, focus, or scroll it.
+      description: |
+        Available on both phone and TV when capabilities.nodeActions is true.
+        No frameId or screenshot is required. Re-reads the same foreground
+        non-keyboard window selection as GET /api/v1/ui at execution time.
+        All selector fields must match one visible node. Matches must be unique:
+        node_ambiguous when multiple match, node_not_found when none match, and
+        ui_incomplete when the 2000-node/depth-50 scan or an unreadable child
+        prevents confirming uniqueness. No persistent nodeId is accepted.
+        Optional packageName guards the foreground root. Requires an enabled,
+        visible node; FOCUS requires focusable. Actions use Android accessibility
+        ACTION_CLICK, ACTION_FOCUS, ACTION_SCROLL_FORWARD, ACTION_SCROLL_BACKWARD.
+        Does not automatically click a selected node's ancestor.
+        Shares the serial action queue and requestId deduplication, rejects
+        drag_in_progress while a drag is active. A timeout cancels queued actions.
+        200 means the app accepted the action; use ui/wait to confirm the result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NodeActionRequest"
+            example:
+              requestId: tv-click-search-001
+              action: CLICK
+              selector:
+                text: 搜索
+                clickable: true
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/actions/focus:
+    post:
+      operationId: navigateTvFocus
+      summary: Move TV input focus in a direction or click the focused control.
+      description: |
+        TV only: phone returns 409 unsupported_device.
+        Requires capabilities.focusNavigation. With focusBackend accessibility:
+        Uses the foreground root's FOCUS_INPUT, not accessibility reader focus.
+        UP/DOWN/LEFT/RIGHT call focusSearch and ACTION_FOCUS on the returned node.
+        CENTER performs ACTION_CLICK on the focused node or a clickable ancestor
+        in the same window. A missing initial focus returns no_focused_node;
+        first select a focusable control via actions/node FOCUS.
+        No directional target or boundary returns focus_target_not_found.
+        Optional packageName guards the foreground window. No frameId is required.
+        With focusBackend adb_shell, injects native DPAD and DPAD_CENTER events.
+        Initial readable focus is not required. Optional packageName still requires
+        a readable foreground root to check the target. Shell returns 202 submitted;
+        a vendor may report unconfirmed injection even after the key takes effect.
+        Inspect the page instead of blindly retrying an unconfirmed input.
+        Shares queue, deduplication and drag exclusion with all device actions.
+        200 means the accessibility action was accepted; verify actual focus/page.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FocusActionRequest"
+            example:
+              requestId: tv-right-001
+              direction: RIGHT
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "202":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/actions/global:
+    post:
+      operationId: globalAction
+      description: Shell backend injects native keys and returns 202; ordinary accessibility returns 200 on acceptance.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GlobalActionRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "202":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/actions/unlock:
+    post:
+      operationId: unlockToHome
+      summary: Wake the phone, dismiss a swipe lock and confirm the default home screen.
+      description: |
+        Phone accessibility backend on API 24+. Requires connected gestures and
+        readable windows, but no frameId or screen-capture permission. One queued
+        action holds a bounded screen wake lock and waits for screen-on.
+        API 26+ first uses the system requestDismissKeyguard API through a
+        short-lived activity; if needed, it falls back to at most two upward
+        swipes while keyguard is locked. It then performs HOME and verifies the
+        default launcher is visible. Already-unlocked phones only return HOME.
+        Secure keyguards are woken but return 409 secure_keyguard; complete
+        PIN/password/pattern/biometric authentication on the phone.
+        Manufacturer restrictions may require lockscreen-display and background
+        activity permissions (MIUI). A blocked unlock activity returns
+        409 lockscreen_permission_required.
+        Shares action deduplication, drag exclusion and timeout cancellation.
+        Execution is bounded to 8 seconds plus 3 seconds of queue allowance;
+        use a client read timeout of at least 15 seconds.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnlockRequest"
+            example:
+              requestId: phone-unlock-001
+      responses:
+        "200":
+          description: Screen is interactive, keyguard is dismissed and the default launcher was observed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnlockResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/drag:
+    get:
+      operationId: getDragStatus
+      summary: Observe the currently held touch without moving or releasing it.
+      description: |
+        Read-only; does not extend the idle deadline. Use after a lost action response.
+        point is the last completed segment's endpoint, not a live position during
+        a moving segment. available describes the backend's gesture capability;
+        start/move also require screen capture. End does not require capture.
+      responses:
+        "200":
+          description: Current drag session or null when no pointer is held.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DragStatus"
+  /api/v1/actions/drag:
+    post:
+      operationId: drag
+      summary: Press, move in segments while held, and release a single touch.
+      description: |
+        Accessibility requires API 26+; adb_shell supports API 22+ with native
+        MotionEvent DOWN/MOVE/UP. Shell input returns 202 submitted; verify the page.
+        The timing and pixel-rounding details below describe accessibility;
+        Shell sends DOWN/UP immediately and interpolates MOVE over durationMs.
+        For ordinary sliders, progress controls, and dragging objects.
+        start submits a 60 ms press at point and keeps the pointer down.
+        move continues the SAME pointer from the last endpoint to point.
+        On completion, start/move leave it held; screenshots and UI reads remain
+        available. No move request is necessary while observing. A move to the
+        same physical pixel waits for durationMs and extends the hold locally,
+        without injecting an empty gesture (Android 9 rejects empty continuations).
+        Coordinates are rounded to physical pixels; returned normalized point
+        reflects the rounded endpoint. end releases at the last endpoint for 60 ms.
+        An executing segment cannot be paused instantly; use short segments when
+        observations are needed. Moves have durationMs 50..5000, default 200.
+        At most one session is active. Use one caller-generated dragId across
+        phases and a distinct requestId for EACH segment. Serially await each
+        response before moving again. All other action endpoints reject requests
+        with drag_in_progress while held; read/wait/config endpoints still work.
+        After 30 seconds without a completed start/move, the server queues an
+        automatic release. Read requests do not extend this deadline. Display
+        changes or stopping capture also queue release, after any running segment.
+        Disconnecting accessibility cancels the gesture and clears the session.
+        A client network disconnect alone cannot be detected reliably; use end
+        or the idle release. A server action timeout cancels queued requests and
+        requests cleanup of an executing drag after that segment.
+        Cached responses are historical: GET /api/v1/drag is the current state.
+        Human verification must be completed by the user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/DragStartRequest"
+                - $ref: "#/components/schemas/DragMoveRequest"
+                - $ref: "#/components/schemas/DragEndRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "202":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          description: |
+            Either Problem (stale_frame/stale_screen/duplicate_request_in_progress)
+            or ActionResult with code drag_in_progress, drag_not_active,
+            drag_id_mismatch, stale_screen, drag_expired, action_cancelled,
+            drag_cancelled, or drag_rejected.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActionResult"
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: |
+            ActionResult when accessibility is disconnected or gesture_timeout;
+            Problem for action_timeout/action_interrupted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActionResult"
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/actions/text:
+    post:
+      operationId: setFocusedInputText
+      summary: Replace the focused input's entire value with Unicode text.
+      description: |
+        First tap the intended input and use ui/wait with focusedEditable true
+        and an optional packageName guard to wait for input focus.
+        Uses Android accessibility ACTION_SET_TEXT; no keyboard key taps or
+        frameId are needed. Empty text clears the input; whitespace is preserved.
+        The optional packageName guards against entering text in another app.
+        Shares the action queue and requestId deduplication with other actions.
+        A 200 completed response confirms the input's readable value matches text.
+        This does not submit a search, send a message, or press the IME action key;
+        use a fresh screenshot and tap the app's Search or other intended button.
+        Requires textInputAvailable in GET /api/v1/status. Both backends use
+        editable accessibility nodes; adb_shell obtains them via UiAutomation.
+        After upgrading the ordinary accessibility backend, some devices require
+        disabling and re-enabling its accessibility service.
+        Apps with custom inputs that do not expose editable accessibility nodes,
+        inputs that reject ACTION_SET_TEXT, and protected or transformed values
+        that cannot be read back may not support this operation.
+        On timeout a queued request is cancelled. A write already started may have
+        taken effect; inspect the screenshot before retrying with a new requestId.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TextInputRequest"
+            example:
+              requestId: ai-taobao-search-text-001
+              text: 蓝牙耳机 降噪
+              packageName: com.taobao.taobao
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "409":
+          description: |
+            no_focused_input, input_not_editable, target_app_mismatch,
+            set_text_rejected, text_not_confirmed, or duplicate_request_in_progress.
+            text_not_confirmed means the write was accepted but its value was not
+            confirmed within 500 ms. Inspect the screenshot before retrying.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: |
+            accessibility_unavailable, window_content_unavailable,
+            window_unavailable, or action_timeout.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/actions/launch:
+    post:
+      operationId: launchApp
+      description: |
+        Open an app using Android's standard package launch Intent.
+        Shares the device action queue and requestId deduplication with other actions.
+        Requires controlConnected (accessibility or adb_shell); no frameId is needed.
+        A 202 submitted response means the launch was submitted, not that the app is
+        visible or ready. Use ui/wait with packageName and an expected node to
+        confirm readiness, or inspect a fresh screenshot before coordinate actions.
+        The app is resumed as Android normally does when opening its launcher entry.
+        Some device firmware requires an additional permission for background
+        activity launches. On the tested MIUI device, allow Phone Control's
+        "后台弹出界面" permission in system app permission settings.
+        The system may silently block a launch if that permission is denied.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LaunchAppRequest"
+            example:
+              requestId: ai-open-wechat-001
+              packageName: com.tencent.mm
+      responses:
+        "202":
+          description: App launch request submitted to Android.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LaunchAppResult"
+              example:
+                requestId: ai-open-wechat-001
+                packageName: com.tencent.mm
+                status: submitted
+                detail: 已向系统提交应用启动请求，请通过截图确认前台画面
+        "400":
+          $ref: "#/components/responses/Problem"
+        "404":
+          description: The app is absent, disabled, not visible, or has no launcher entry.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          $ref: "#/components/responses/ControlActionFailure"
+        "503":
+          $ref: "#/components/responses/ControlActionFailure"
+components:
+  parameters:
+    FrameId:
+      name: frameId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: "^[0-9]+$"
+  responses:
+    ControlActionFailure:
+      description: |
+        Problem for parameter/state checks, duplicate in-progress request or
+        action timeout/interruption; ActionResult for backend action failures.
+        Codes include node_not_found, node_ambiguous, ui_incomplete, stale_node,
+        node_action_rejected, no_focused_node, focus_target_not_found,
+        target_app_mismatch, drag_in_progress, accessibility_unavailable,
+        window_content_unavailable, window_unavailable, unsupported_device,
+        stale_frame, stale_screen, unsupported_android_version,
+        key_injection_failed, launch_rejected, shell_action_failed,
+        action_timeout, action_interrupted, duplicate_request_in_progress,
+        service_restarted. Every actions request may include instanceId from
+        GET status; a mismatch returns 409 before execution or deduplication.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ActionResult"
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    FrameImage:
+      description: JPEG screen image with metadata for the exact same frame.
+      headers:
+        X-Control-Instance-Id:
+          description: Service instance UUID, also present on all other HTTP responses.
+          schema:
+            type: string
+            format: uuid
+        ETag:
+          schema:
+            type: string
+        X-Frame-Id:
+          schema:
+            type: string
+        X-Screen-Epoch:
+          schema:
+            type: string
+        X-Frame-Metadata:
+          description: JSON-encoded object matching the Frame schema.
+          schema:
+            type: string
+      content:
+        image/jpeg:
+          schema:
+            type: string
+            format: binary
+    ActionResult:
+      description: Result after the action completes; execution is serialized on the device.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ActionResult"
+    Problem:
+      description: RFC 9457-style problem response.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    UiSnapshot:
+      type: object
+      required: [snapshotId, observedAt, windowId, windowType, packageName, screen, nodes, truncated]
+      properties:
+        snapshotId:
+          type: string
+          format: uuid
+          description: Unique observation ID; nodes are not persistent action targets.
+        observedAt:
+          type: string
+          format: date-time
+        windowId:
+          type: integer
+        windowType:
+          type: string
+          nullable: true
+          enum: [APPLICATION, SYSTEM, ACCESSIBILITY_OVERLAY, SPLIT_SCREEN_DIVIDER, UNKNOWN, null]
+        packageName:
+          type: string
+          nullable: true
+          description: Package exposed by the selected foreground window's root.
+        screen:
+          type: object
+          required: [width, height]
+          properties:
+            width:
+              type: integer
+              description: Physical screen width in pixels.
+            height:
+              type: integer
+              description: Physical screen height in pixels.
+        nodes:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/UiNode"
+        truncated:
+          type: boolean
+          description: Scan hit a node/depth limit or could not read a child.
+    UiNode:
+      type: object
+      required:
+        - id
+        - parentId
+        - text
+        - contentDescription
+        - hintText
+        - resourceId
+        - className
+        - bounds
+        - clickable
+        - editable
+        - enabled
+        - focused
+        - focusable
+        - scrollable
+        - longClickable
+        - checkable
+        - checked
+        - selected
+        - password
+      properties:
+        id:
+          type: string
+          description: Tree path within this snapshot, such as 0.2.1.
+        parentId:
+          type: string
+          nullable: true
+          description: Nearest retained ancestor ID; null for the root.
+        text:
+          type: string
+          nullable: true
+          description: Null for passwords; empty editable inputs are empty on API 26+. Older systems may expose hint text as the value.
+        contentDescription:
+          type: string
+          nullable: true
+        hintText:
+          type: string
+          nullable: true
+          description: Separate input hint on API 26+; null on older systems.
+        resourceId:
+          type: string
+          nullable: true
+          example: com.android.settings:id/search
+        className:
+          type: string
+          nullable: true
+          example: android.widget.EditText
+        bounds:
+          type: object
+          required: [left, top, right, bottom]
+          description: Physical screen pixels, potentially extending beyond screen edges.
+          properties:
+            left:
+              type: integer
+            top:
+              type: integer
+            right:
+              type: integer
+            bottom:
+              type: integer
+        clickable:
+          type: boolean
+        editable:
+          type: boolean
+        enabled:
+          type: boolean
+        focused:
+          type: boolean
+          description: Has input focus, distinct from accessibility reader focus.
+        focusable:
+          type: boolean
+          description: Can receive input focus.
+        scrollable:
+          type: boolean
+        longClickable:
+          type: boolean
+        checkable:
+          type: boolean
+        checked:
+          type: boolean
+        selected:
+          type: boolean
+        password:
+          type: boolean
+    UiNodeCondition:
+      type: object
+      anyOf:
+        - required: [text]
+        - required: [textContains]
+        - required: [contentDescription]
+        - required: [resourceId]
+        - required: [className]
+        - required: [clickable]
+        - required: [editable]
+        - required: [enabled]
+        - required: [focused]
+        - required: [focusable]
+        - required: [bounds]
+      properties:
+        text:
+          type: string
+          description: Exact text; empty string can match empty editable inputs.
+        textContains:
+          type: string
+        contentDescription:
+          type: string
+        resourceId:
+          type: string
+          minLength: 1
+        className:
+          type: string
+          minLength: 1
+        clickable:
+          type: boolean
+        editable:
+          type: boolean
+        enabled:
+          type: boolean
+        focused:
+          type: boolean
+        focusable:
+          type: boolean
+        bounds:
+          $ref: "#/components/schemas/UiBoundsSelector"
+        present:
+          type: boolean
+          default: true
+          description: False waits for absence of a node matching all supplied selectors.
+    UiBoundsSelector:
+      type: object
+      required: [left, top, right, bottom]
+      description: |
+        Exact current physical-pixel bounds from GET /api/v1/ui. Useful to
+        distinguish unnamed TV cards with identical class and state. Re-read
+        after scrolling or animation; old bounds may no longer match.
+      properties:
+        left:
+          type: integer
+          format: int32
+        top:
+          type: integer
+          format: int32
+        right:
+          type: integer
+          format: int32
+        bottom:
+          type: integer
+          format: int32
+    NodeActionRequest:
+      type: object
+      required: [requestId, action, selector]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        action:
+          type: string
+          enum: [CLICK, FOCUS, SCROLL_FORWARD, SCROLL_BACKWARD]
+        selector:
+          allOf:
+            - $ref: "#/components/schemas/UiNodeCondition"
+            - type: object
+              properties:
+                present:
+                  type: boolean
+                  enum: [true]
+        packageName:
+          type: string
+          minLength: 1
+          description: Guard that the current foreground root belongs to this app.
+    FocusActionRequest:
+      type: object
+      required: [requestId, direction]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        direction:
+          type: string
+          enum: [UP, DOWN, LEFT, RIGHT, CENTER]
+        packageName:
+          type: string
+          minLength: 1
+    UiWaitRequest:
+      type: object
+      anyOf:
+        - required: [packageName]
+        - required: [node]
+        - required: [focusedEditable]
+      properties:
+        packageName:
+          type: string
+          minLength: 1
+        node:
+          $ref: "#/components/schemas/UiNodeCondition"
+        focusedEditable:
+          type: boolean
+          description: Whether any enabled editable node has input focus.
+        timeoutMs:
+          type: integer
+          minimum: 0
+          maximum: 30000
+          default: 5000
+    UiWaitResult:
+      type: object
+      required: [matched, elapsedMs, ui]
+      properties:
+        matched:
+          type: boolean
+        elapsedMs:
+          type: integer
+          minimum: 0
+          description: Server elapsed time, including observation work.
+        ui:
+          oneOf:
+            - $ref: "#/components/schemas/UiSnapshot"
+            - type: object
+              nullable: true
+              enum: [null]
+    AppList:
+      type: object
+      required: [query, total, apps]
+      properties:
+        query:
+          type: string
+          description: Trimmed query used to filter results; empty string lists all launchable apps.
+        total:
+          type: integer
+          minimum: 0
+          description: Number of matching apps in this response.
+        apps:
+          type: array
+          items:
+            $ref: "#/components/schemas/LaunchableApp"
+    LaunchableApp:
+      type: object
+      required: [packageName, label, launch, launchIntent]
+      properties:
+        packageName:
+          type: string
+          example: com.tencent.mm
+        label:
+          type: string
+          example: 微信
+        launch:
+          $ref: "#/components/schemas/AppLaunchTemplate"
+        launchIntent:
+          $ref: "#/components/schemas/AppLaunchIntent"
+      example:
+        packageName: com.tencent.mm
+        label: 微信
+        launch:
+          method: POST
+          path: /api/v1/actions/launch
+          body:
+            packageName: com.tencent.mm
+          requiredFields: [requestId]
+        launchIntent:
+          action: android.intent.action.MAIN
+          categories: [android.intent.category.LAUNCHER]
+          component: com.tencent.mm/com.tencent.mm.ui.LauncherUI
+          flags: 268435456
+    AppLaunchTemplate:
+      type: object
+      required: [method, path, body, requiredFields]
+      properties:
+        method:
+          type: string
+          enum: [POST]
+        path:
+          type: string
+          enum: [/api/v1/actions/launch]
+        body:
+          type: object
+          required: [packageName]
+          properties:
+            packageName:
+              type: string
+        requiredFields:
+          type: array
+          description: Caller-provided fields to add to body before invoking the launch API.
+          minItems: 1
+          maxItems: 1
+          items:
+            type: string
+            enum: [requestId]
+    AppLaunchIntent:
+      type: object
+      required: [action, categories, component, flags]
+      properties:
+        action:
+          type: string
+        categories:
+          type: array
+          items:
+            type: string
+        component:
+          type: string
+          nullable: true
+          description: Resolved component as package/class, using the full Activity class name.
+        flags:
+          type: integer
+          description: Android Intent flags, including FLAG_ACTIVITY_NEW_TASK.
+    LaunchAppRequest:
+      type: object
+      required: [requestId, packageName]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        packageName:
+          type: string
+          minLength: 1
+          description: Package name of the app to open, obtained from GET /api/v1/apps.
+    LaunchAppResult:
+      type: object
+      required: [requestId, packageName, status, detail]
+      properties:
+        requestId:
+          type: string
+        packageName:
+          type: string
+        status:
+          type: string
+          enum: [submitted]
+        detail:
+          type: string
+    TextInputRequest:
+      type: object
+      required: [requestId, text]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        text:
+          type: string
+          description: Entire replacement value; empty clears it. Unicode and whitespace are preserved.
+        packageName:
+          type: string
+          minLength: 1
+          description: If provided, the focused input must belong to this package.
+    Status:
+      type: object
+      required: [service, instanceId, controlBackend, controlConnected, deviceType, capabilities, deviceState, authenticationRequired, guideUrl, openapiUrl, accessibilityConnected, textInputAvailable, uiAvailable, dragAvailable, capture, server]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        service:
+          type: string
+        controlBackend:
+          type: string
+          enum: [accessibility, adb_shell]
+        controlConnected:
+          type: boolean
+          description: Actual backend is connected; use this for both runtime modes.
+        deviceType:
+          type: string
+          enum: [phone, tv]
+          description: Runtime UiMode television or Leanback/television feature detection.
+        capabilities:
+          $ref: "#/components/schemas/DeviceCapabilities"
+        deviceState:
+          $ref: "#/components/schemas/DeviceState"
+        authenticationRequired:
+          type: boolean
+          enum: [false]
+        guideUrl:
+          type: string
+          enum: [/api/v1/guide]
+          description: AI operating guide, relative to the API origin.
+        openapiUrl:
+          type: string
+          enum: [/api/v1/openapi.yaml]
+          description: Exact API contract, relative to the API origin.
+        accessibilityConnected:
+          type: boolean
+          description: Ordinary APK accessibility service; false in adb_shell mode.
+        textInputAvailable:
+          type: boolean
+          description: Control backend is connected and can retrieve input nodes via AccessibilityService or UiAutomation.
+        uiAvailable:
+          type: boolean
+          description: Control backend is connected and has window-content capability via AccessibilityService or UiAutomation.
+        dragAvailable:
+          type: boolean
+          description: Backend supports continuing gestures (accessibility API 26+ or shell API 22+).
+        capture:
+          type: object
+          required:
+            - projectionActive
+            - active
+            - mediaProjectionActive
+            - available
+            - source
+            - screenEpoch
+            - sourceWidth
+            - sourceHeight
+            - rotation
+            - densityDpi
+            - config
+          properties:
+            projectionActive:
+              type: boolean
+              description: Legacy compatibility alias for active; true for any active capture backend, not only MediaProjection.
+            active:
+              type: boolean
+              description: A capture backend has established the current screen epoch and can publish frames.
+            mediaProjectionActive:
+              type: boolean
+              description: An authorized MediaProjection session is valid. Capture remains request-driven; idle output is detached.
+            available:
+              type: boolean
+              description: At least one backend can currently serve a new screenshot request.
+            source:
+              type: string
+              enum: [none, accessibility, media_projection, adb_shell]
+              description: Selected or active capture backend. Accessibility is Android 11+ on-demand capture.
+            screenEpoch:
+              type: string
+            sourceWidth:
+              type: integer
+            sourceHeight:
+              type: integer
+            rotation:
+              type: integer
+            densityDpi:
+              type: integer
+            config:
+              $ref: "#/components/schemas/CaptureConfig"
+            latestFrame:
+              $ref: "#/components/schemas/Frame"
+            mode:
+              type: string
+              enum: [continuous, active, idle, paused, on_demand, unavailable]
+              description: Current scheduling state. Phone and Shell normally use on_demand; active is transient while a MediaProjection request waits for a frame. Legacy continuous, idle, and paused values may be returned by older servers.
+            effectiveFrameIntervalMs:
+              type: integer
+              description: Actual timer period. On-demand backends report 0 because no periodic capture timer is running; config.frameIntervalMs still controls Web polling and recent-frame reuse.
+            frameAgeMs:
+              type: integer
+              format: int64
+              nullable: true
+              description: Monotonic milliseconds since publishing the current latest frame; null when no frame. Evaluate against effectiveFrameIntervalMs; a static phone MediaProjection screen may legitimately have an older frame.
+            lastSuccessAt:
+              type: string
+              format: date-time
+              nullable: true
+              description: Wall-clock timestamp of the last successfully published frame, retained after capture stops.
+            lastError:
+              type: string
+              nullable: true
+              description: Most recent Shell capture error; cleared by the next successfully published frame.
+            lastErrorAt:
+              type: string
+              format: date-time
+              nullable: true
+        server:
+          type: object
+          required: [host, port]
+          properties:
+            host:
+              type: string
+            port:
+              type: integer
+    DeviceCapabilities:
+      type: object
+      description: Service capability at read time; specific apps may reject an action.
+      required: [screenCapture, coordinateGestures, continuousDrag, nodeActions, focusNavigation, focusBackend, nativeKeyInjection, appLaunch, textInput, globalActions, unlockToHome]
+      properties:
+        screenCapture:
+          type: boolean
+          description: A screen-capture backend is available via accessibility screenshot, MediaProjection, or UiAutomation.
+        coordinateGestures:
+          type: boolean
+          description: Capture and gestures are active (accessibility API 24+ or shell API 22+).
+        continuousDrag:
+          type: boolean
+          description: Capture and continuing gestures are active (accessibility API 26+ or shell API 22+).
+        nodeActions:
+          type: boolean
+          description: Accessibility window-content capability is available.
+        focusNavigation:
+          type: boolean
+          description: TV and either readable accessibility controls or native shell keys are available.
+        focusBackend:
+          type: string
+          enum: [accessibility, adb_shell]
+        nativeKeyInjection:
+          type: boolean
+          description: True for the ADB-started shell backend, false for ordinary APK accessibility.
+        appLaunch:
+          type: boolean
+        textInput:
+          type: boolean
+        globalActions:
+          type: boolean
+        unlockToHome:
+          type: boolean
+          description: Phone API 24+ accessibility gestures and window reads are connected. Secure locks still need user authentication.
+    DeviceState:
+      type: object
+      description: System state at observation time, independent of capture. Deduplicated action responses retain their original state; GET status returns a fresh observation. An asleep phone may still return an old latest frame.
+      required: [interactive, keyguardLocked, keyguardSecure]
+      properties:
+        interactive:
+          type: boolean
+          description: PowerManager reports the device is awake and interactive.
+        keyguardLocked:
+          type: boolean
+          description: Keyguard is currently showing, including a swipe-only lock.
+        keyguardSecure:
+          type: boolean
+          description: A secure device lock is configured; does not itself mean the phone is currently locked.
+    UnlockRequest:
+      type: object
+      required: [requestId]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+    UnlockResult:
+      allOf:
+        - $ref: "#/components/schemas/ActionResult"
+        - type: object
+          required: [deviceState]
+          properties:
+            deviceState:
+              $ref: "#/components/schemas/DeviceState"
+    Frame:
+      type: object
+      required: [instanceId, frameId, screenEpoch, capturedAt, source, image]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        frameId:
+          type: string
+        screenEpoch:
+          type: string
+        capturedAt:
+          type: string
+          format: date-time
+        source:
+          type: object
+          required: [width, height, rotation, densityDpi]
+          properties:
+            width:
+              type: integer
+            height:
+              type: integer
+            rotation:
+              type: integer
+            densityDpi:
+              type: integer
+        image:
+          type: object
+          required: [width, height, mimeType, bytes, jpegQuality, url]
+          properties:
+            width:
+              type: integer
+            height:
+              type: integer
+            mimeType:
+              type: string
+              enum: [image/jpeg]
+            bytes:
+              type: integer
+              minimum: 0
+            jpegQuality:
+              type: integer
+              minimum: 20
+              maximum: 90
+            url:
+              type: string
+    CaptureConfig:
+      type: object
+      required: [jpegQuality, jpegQualityMin, jpegQualityMax, frameIntervalMs, frameIntervalOptionsMs]
+      properties:
+        jpegQuality:
+          type: integer
+          minimum: 20
+          maximum: 90
+          description: JPEG quality used for future encoded frames; default 60. Lower values compress more.
+        jpegQualityMin:
+          type: integer
+          enum: [20]
+        jpegQualityMax:
+          type: integer
+          enum: [90]
+        frameIntervalMs:
+          type: integer
+          enum: [200, 300, 500, 800, 1000, 1500, 2000]
+          description: Minimum interval between encoded frames; default 200 ms. Static screens and accessibility on-demand capture may produce fewer frames.
+        frameIntervalOptionsMs:
+          type: array
+          items:
+            type: integer
+            enum: [200, 300, 500, 800, 1000, 1500, 2000]
+    CaptureConfigRequest:
+      type: object
+      anyOf:
+        - required: [jpegQuality]
+        - required: [frameIntervalMs]
+      properties:
+        jpegQuality:
+          type: integer
+          minimum: 20
+          maximum: 90
+        frameIntervalMs:
+          type: integer
+          enum: [200, 300, 500, 800, 1000, 1500, 2000]
+    NormalizedPoint:
+      type: object
+      required: [x, y]
+      properties:
+        x:
+          type: number
+          minimum: 0
+          maximum: 1
+        y:
+          type: number
+          minimum: 0
+          maximum: 1
+    TapRequest:
+      type: object
+      required: [requestId, frameId, space, point]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        frameId:
+          type: string
+        space:
+          type: string
+          enum: [normalized]
+        point:
+          $ref: "#/components/schemas/NormalizedPoint"
+    SwipeRequest:
+      type: object
+      required: [requestId, frameId, space, from, to, durationMs]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        frameId:
+          type: string
+        space:
+          type: string
+          enum: [normalized]
+        from:
+          $ref: "#/components/schemas/NormalizedPoint"
+        to:
+          $ref: "#/components/schemas/NormalizedPoint"
+        durationMs:
+          type: integer
+          minimum: 50
+          maximum: 5000
+    GlobalActionRequest:
+      type: object
+      required: [requestId, action]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        action:
+          type: string
+          enum: [BACK, HOME, RECENTS]
+    DragStartRequest:
+      type: object
+      required: [requestId, dragId, phase, frameId, point]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        dragId:
+          $ref: "#/components/schemas/RequestId"
+        phase:
+          type: string
+          enum: [start]
+        frameId:
+          type: string
+        space:
+          type: string
+          enum: [normalized]
+          default: normalized
+        point:
+          $ref: "#/components/schemas/NormalizedPoint"
+    DragMoveRequest:
+      type: object
+      required: [requestId, dragId, phase, frameId, point]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        dragId:
+          $ref: "#/components/schemas/RequestId"
+        phase:
+          type: string
+          enum: [move]
+        frameId:
+          type: string
+          description: Must refer to the same screen epoch and dimensions as start.
+        space:
+          type: string
+          enum: [normalized]
+          default: normalized
+        point:
+          $ref: "#/components/schemas/NormalizedPoint"
+        durationMs:
+          type: integer
+          minimum: 50
+          maximum: 5000
+          default: 200
+    DragEndRequest:
+      type: object
+      required: [requestId, dragId, phase]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        dragId:
+          $ref: "#/components/schemas/RequestId"
+        phase:
+          type: string
+          enum: [end]
+    DragInfo:
+      type: object
+      required: [dragId, phase, screenEpoch, source, point, expiresAt]
+      properties:
+        dragId:
+          type: string
+        phase:
+          type: string
+          enum: [moving, holding, ending, ended]
+        screenEpoch:
+          type: string
+        source:
+          type: object
+          required: [width, height]
+          properties:
+            width:
+              type: integer
+            height:
+              type: integer
+        point:
+          $ref: "#/components/schemas/NormalizedPoint"
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Idle release time estimate; null after explicit end.
+    DragStatus:
+      type: object
+      required: [available, active, idleTimeoutMs, drag]
+      properties:
+        available:
+          type: boolean
+        active:
+          type: boolean
+        idleTimeoutMs:
+          type: integer
+          enum: [30000]
+        drag:
+          oneOf:
+            - $ref: "#/components/schemas/DragInfo"
+            - type: object
+              nullable: true
+              enum: [null]
+    InstanceId:
+      type: string
+      format: uuid
+      description: Control service instance UUID. Changes on service restart. Optional on all actions requests; when supplied it must match the current service, otherwise 409 service_restarted is returned without executing the action.
+    RequestId:
+      type: string
+      description: |
+        Use a unique ID for each logical action, across all action endpoints.
+        Reusing an ID returns its cached result without performing the action again.
+        Results are retained for the newest 256 actions until the server restarts.
+      minLength: 1
+      maxLength: 128
+      pattern: "^[A-Za-z0-9._:-]+$"
+    ActionResult:
+      type: object
+      required: [requestId, status, detail]
+      properties:
+        requestId:
+          type: string
+        status:
+          type: string
+          enum: [completed, submitted, cancelled, rejected, unavailable]
+        detail:
+          type: string
+        code:
+          type: string
+          description: Machine-readable error when the action is not completed.
+        drag:
+          $ref: "#/components/schemas/DragInfo"
+    Problem:
+      type: object
+      required: [type, title, status, code, detail]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+        detail:
+          type: string

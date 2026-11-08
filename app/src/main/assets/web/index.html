@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>手机远控</title>
+  <style nonce="cGhvbmUtY29udHJvbA==">/*__PHONE_APP_CSS__*/</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <strong id="brandTitle">手机远控</strong>
+    </div>
+    <div class="connection" id="connection">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="connectionText">连接中</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="viewer" aria-label="手机画面">
+      <div class="gesture-controls" aria-label="滑动控制方式">
+        <label for="swipeMode">滑动方式</label>
+        <select id="swipeMode" aria-describedby="swipeHelp">
+          <option value="swipe">普通滑动</option>
+          <option value="drag" selected>持续拖动</option>
+        </select>
+        <span id="dragStatus" role="status" hidden>未开始</span>
+        <button id="releaseDrag" type="button" hidden disabled>松开</button>
+      </div>
+      <p class="gesture-hint" id="swipeHelp">按住鼠标移动，停住可观察画面；松开鼠标或按 Esc 结束。30 秒未移动会自动松开。</p>
+      <section id="tvControls" class="tv-controls" aria-label="电视遥控" hidden>
+        <div class="dpad" aria-label="方向和确认">
+          <button type="button" data-focus-direction="UP" aria-label="向上">↑</button>
+          <button type="button" data-focus-direction="LEFT" aria-label="向左">←</button>
+          <button type="button" data-focus-direction="CENTER" aria-label="确认">确认</button>
+          <button type="button" data-focus-direction="RIGHT" aria-label="向右">→</button>
+          <button type="button" data-focus-direction="DOWN" aria-label="向下">↓</button>
+        </div>
+        <div class="tv-nodes">
+          <p id="focusedNode" role="status">正在读取焦点</p>
+          <label for="tvNode">页面控件</label>
+          <select id="tvNode"><option value="">等待页面控件</option></select>
+          <div class="node-buttons">
+            <button type="button" data-node-action="FOCUS">聚焦</button>
+            <button type="button" data-node-action="CLICK">点击</button>
+            <button type="button" data-node-action="SCROLL_BACKWARD">向前滚动</button>
+            <button type="button" data-node-action="SCROLL_FORWARD">向后滚动</button>
+          </div>
+          <p class="tv-hint">支持触摸时可直接点击或拖动画面。键盘方向键和 Enter 可导航；不响应触摸的应用请使用方向键或页面控件。</p>
+        </div>
+      </section>
+      <div class="screen-shell" id="screenShell">
+        <img id="screenImage" alt="手机屏幕画面" draggable="false" hidden>
+        <div class="screen-empty" id="screenEmpty">等待屏幕画面</div>
+        <span class="touch-marker" id="touchMarker" aria-hidden="true"></span>
+      </div>
+      <nav class="device-controls" aria-label="系统导航">
+        <button id="unlockPhone" class="wake-button" type="button" disabled
+          title="唤醒、解锁并回到主屏幕">一键唤醒</button>
+        <button class="icon-button" type="button" data-global-action="BACK"
+          title="返回" aria-label="返回">
+          <span aria-hidden="true">←</span>
+        </button>
+        <button class="icon-button" type="button" data-global-action="HOME"
+          title="主屏幕" aria-label="主屏幕">
+          <span aria-hidden="true">⌂</span>
+        </button>
+        <button class="icon-button" type="button" data-global-action="RECENTS"
+          title="多任务" aria-label="多任务">
+          <span aria-hidden="true">▣</span>
+        </button>
+      </nav>
+      <p id="unlockStatus" class="action-feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <aside class="runtime-panel" aria-label="运行状态">
+      <h2>运行状态</h2>
+      <dl>
+        <div>
+          <dt>设备</dt>
+          <dd id="deviceTypeStatus">未知</dd>
+        </div>
+        <div>
+          <dt>画面</dt>
+          <dd id="captureStatus">未知</dd>
+        </div>
+        <div>
+          <dt>控制</dt>
+          <dd id="accessibilityStatus">未知</dd>
+        </div>
+        <div>
+          <dt>分辨率</dt>
+          <dd id="resolutionStatus">未知</dd>
+        </div>
+        <div>
+          <dt>帧</dt>
+          <dd id="frameStatus">无</dd>
+        </div>
+        <div>
+          <dt>大小</dt>
+          <dd id="frameSizeStatus">无</dd>
+        </div>
+        <div>
+          <dt>获取耗时</dt>
+          <dd id="frameLatencyStatus">无</dd>
+        </div>
+        <div>
+          <dt>刷新帧率</dt>
+          <dd id="frameRateStatus">0.0 FPS</dd>
+        </div>
+        <div>
+          <dt><label for="frameInterval">采集间隔</label></dt>
+          <dd>
+            <select id="frameInterval" title="同时调整手机采集和浏览器刷新间隔">
+              <option value="200">0.2 秒</option>
+              <option value="300">0.3 秒</option>
+              <option value="500">0.5 秒</option>
+              <option value="800">0.8 秒</option>
+              <option value="1000">1 秒</option>
+              <option value="1500">1.5 秒</option>
+              <option value="2000">2 秒</option>
+            </select>
+          </dd>
+        </div>
+        <div>
+          <dt><label for="jpegQuality">压缩质量</label></dt>
+          <dd class="range-field">
+            <span id="jpegQualityValue">60</span>
+            <input id="jpegQuality" type="range" min="20" max="90" step="5"
+              value="70" title="JPEG 质量，数值越低压缩越强">
+          </dd>
+        </div>
+      </dl>
+      <p class="error-message" id="errorMessage" role="status"></p>
+    </aside>
+  </main>
+
+  <script nonce="cGhvbmUtY29udHJvbA==">/*__PHONE_APP_JS__*/</script>
+</body>
+</html>
