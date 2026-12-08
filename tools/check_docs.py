@@ -33,6 +33,7 @@ def prose(text):
 def anchors(text):
     result = set()
     for line in prose(text):
+        result.update(html.unescape(value) for value in re.findall(r'<a\b[^>]*\bid\s*=\s*["\']([^"\']+)["\']', line, re.I))
         heading = re.match(r"^#{1,6}\s+(.+?)(?:\s+#+)?\s*$", line)
         if not heading:
             continue

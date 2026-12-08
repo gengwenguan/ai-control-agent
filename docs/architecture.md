@@ -46,6 +46,15 @@ HTTP 服务、无障碍连接和 MediaProjection 授权是独立状态。无障�
 无障碍按需截图随服务连接恢复；MediaProjection 会话需重新确认系统授权。
 电池优化豁免用于解除 Android 标准省电限制，厂商后台权限需另行设置。
 
+手机可选 `DeviceCertificates` 在服务存活期间通过受保护 HTTPS info/sync 接入 camera-hub，
+从系统稳定 IPv6 信息确定 IID，本机生成并保存 EC 私钥和 CSR，只领取证书链。
+已有有效链先恢复，网络/配置变化触发同步，后台低频检查续期。配置失败不阻止 HTTP。
+`ControlHttpsServer` 监听 9443 并委托同一个 HTTP 路由对象，动作缓存、instanceId、
+控制后端和 FrameStore 都不重复创建；新接受连接使用当前 SSLContext。
+服务停止同时结束 HTTPS 监听，TV/独立 Shell 不挂接该客户端。
+配置入口位于原生首页可选增强，公共状态仅有 `https.enabled/active/port/state`。
+证书 Token 只鉴权到 Hub，不改变控制接口的无鉴权状态。
+
 ### 安卓电视 ShellAgent
 
 此路径适用于 Android 5.1 / API 22+ 的电视或电视盒子，需要开启并授权 ADB。

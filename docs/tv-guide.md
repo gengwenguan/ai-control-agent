@@ -13,6 +13,9 @@
 `runtime` 与 `GET /api/v1/status` 来自同一实现，都是读取时的快照；
 `deviceType:"tv"` 表示电视模式。`app.versionName/versionCode` 是当前提供 HTTP
 服务的代码版本，Shell 模式下来自复制的 APK，无需安装普通远控 App。
+`runtime.https` 在 TV 和独立 Shell 模式返回 `enabled:false`、`active:false`、
+`state:"unavailable"`。域名与 HTTPS 9443 目前仅由普通手机 App 的可选增强提供，
+不改变电视 HTTP 部署、控制权限或调用者鉴权状态。
 `capabilities` 表示当前服务能力，具体应用仍可能拒绝操作：
 
 | 字段 | 含义 |

@@ -1,6 +1,6 @@
 # 手机远控：AI 接入与操作说明
 
-这是当前 Android 手机提供的 HTTP 控制说明。AI 可以读取页面、查看截图、
+这是当前 Android 手机提供的 HTTP / HTTPS 控制说明。AI 可以读取页面、查看截图、
 查找并启动应用、点击、滑动、输入整段文字，以及执行返回、主页和多任务操作。
 请围绕用户当前任务，按“观察 → 操作 → 等待预期变化 → 确认结果”的流程控制手机。
 
@@ -24,6 +24,14 @@
 `http://设备地址:9080/api/v1/status`。路径以 `/` 开头，不要接在 `/api/v1/guide` 后面。
 使用用户提供且已经可访问的地址；`server.host` 是监听地址，不能用作客户端地址。
 
+手机首页“可选增强 → 域名与 HTTPS”配置成功后，也可读取
+`https://phone-02.example.com:9443/api/v1/guide`，并以该 HTTPS origin 调用所有原接口。
+域名配置区会分别展示 HTTPS 是否已生效与 Hub 的签发/续期异常、下次尝试时间。
+续期失败不影响仍有效的旧证书；旧证书到期后不再接受新 HTTPS 连接。
+两个监听共用 `instanceId`、帧与动作去重缓存，换证不重启控制后端。
+`runtime.https.active` 只表示本机监听和证书就绪，外部访问仍需实际验证。
+证书配置、Token、CSR 和私钥只由手机本地设置管理，不从远控 API 读取或修改。
+
 AI 的运行环境需要有可访问该手机地址的 HTTP GET/POST 工具。
 截图判断还需要下载并查看图片的能力。只会阅读网页、无法发 POST 的 AI
 可以理解说明，但需要执行工具才能实际控制。无需安装专属 SDK 或训练模型。
@@ -32,7 +40,8 @@ AI 的运行环境需要有可访问该手机地址的 HTTP GET/POST 工具。
 - 完整字段契约：[GET /api/v1/openapi.yaml](/api/v1/openapi.yaml)。
 - 本说明入口：[GET /api/v1/guide](/api/v1/guide)。
 - 所有 JSON 请求使用 UTF-8，发送 `Content-Type: application/json`。
-- 当前版本 `authenticationRequired=false`，无需 token；以在线状态和契约为准。
+- 当前版本 HTTP 和 HTTPS 均为 `authenticationRequired=false`；证书管理 Token
+  只鉴权手机到 Hub 的 info/sync 请求，不是调用远控接口的凭据。
 - 所有 HTTP 响应强制 `Connection: close`，客户端不能依赖连接复用。
 - 一般请求建议预留 10 秒以上网络超时；条件等待请求的客户端读超时应至少为
   `timeoutMs + 3000` 毫秒，再加网络余量。
