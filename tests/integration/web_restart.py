@@ -21,6 +21,8 @@ class Fixture:
     release_start = threading.Event()
     stale = False
     idle = False
+    max_touch_points = 1
+    max_touch_starts = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -56,7 +58,9 @@ class Handler(BaseHTTPRequestHandler):
                 "instanceId": self.instance, "controlBackend": "accessibility" if PHONE else "adb_shell",
                 "controlConnected": True,
                 "deviceType": "phone" if PHONE else "tv", "uiAvailable": True, "dragAvailable": True,
-                "capabilities": {"focusNavigation": True, "coordinateGestures": True},
+                "capabilities": {"focusNavigation": True, "coordinateGestures": True,
+                                 "maxTouchPoints": Fixture.max_touch_points,
+                                 "maxTouchStarts": Fixture.max_touch_starts},
                 "capture": {"projectionActive": True, "active": True, "available": True,
                             "source": "accessibility" if PHONE else "adb_shell",
                             "screenEpoch": "1", "sourceWidth": 100,
@@ -112,7 +116,7 @@ def main():
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"http://127.0.0.1:{server.server_port}/")
-            page.wait_for_load_state("networkidle")
+            # The viewer polls continuously, so wait for the rendered frame.
             page.wait_for_selector("#screenImage:visible")
             page.wait_for_function("document.querySelector('#frameStatus').textContent === '#1'")
             controls = page.locator("select,button,img").evaluate_all("(els)=>els.map(e=>e.id)")

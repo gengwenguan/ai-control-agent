@@ -10,6 +10,9 @@ interface ControlBackend {
     val isUiAvailable: Boolean
     val isGestureAvailable: Boolean
     val isDragAvailable: Boolean
+    val maxTouchPoints: Int
+    /** New presses before all pointers lift; null means no cumulative limit. */
+    val maxTouchStarts: Int? get() = null
     val isUnlockAvailable: Boolean get() = false
     val dragInfo: DragInfo?
     fun observeUi(): ActionFuture<UiSnapshot>

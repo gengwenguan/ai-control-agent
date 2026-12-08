@@ -514,11 +514,12 @@ paths:
   /api/v1/drag:
     get:
       operationId: getDragStatus
-      summary: Observe the currently held touch without moving or releasing it.
+      summary: Observe the currently held touches without moving or releasing them.
       description: |
         Read-only; does not extend the idle deadline. Use after a lost action response.
-        point is the last completed segment's endpoint, not a live position during
-        a moving segment. available describes the backend's gesture capability;
+        pointers are the last completed segment's active endpoints, not live positions.
+        point is a legacy alias for the first pointer (last endpoint after end).
+        available describes the backend's gesture capability;
         start/move also require screen capture. End does not require capture.
       responses:
         "200":
@@ -530,21 +531,36 @@ paths:
   /api/v1/actions/drag:
     post:
       operationId: drag
-      summary: Press, move in segments while held, and release a single touch.
+      summary: Press, synchronously move or change held touches, and release them.
       description: |
         Accessibility requires API 26+; adb_shell supports API 22+ with native
-        MotionEvent DOWN/MOVE/UP. Shell input returns 202 submitted; verify the page.
+        MotionEvent DOWN/POINTER_DOWN/MOVE/POINTER_UP/UP.
+        Shell input returns 202 submitted; verify the page.
         The timing and pixel-rounding details below describe accessibility;
         Shell sends DOWN/UP immediately and interpolates MOVE over durationMs.
         For ordinary sliders, progress controls, and dragging objects.
-        start submits a 60 ms press at point and keeps the pointer down.
-        move continues the SAME pointer from the last endpoint to point.
+        start presses all pointers. move supplies the COMPLETE active pointer set:
+        retained IDs continue from their last endpoints, new IDs press, omitted IDs lift.
+        IDs are unique nonnegative int32 values, stable until lift, independent of native
+        MotionEvent IDs. Count must not exceed capabilities.maxTouchPoints (currently 10).
+        Legacy point is equivalent to pointers with ID 0; do not provide both.
+        To finish all pointers use end, not an empty pointers array.
+        Accessibility delays new pointers by 1 ms when continuing existing ones.
+        If a move both removes and adds IDs, accessibility first releases removed
+        pointers in a separate 60 ms segment, retaining all others, then adds new ones.
+        Accessibility also limits cumulative new presses before all pointers lift
+        to capabilities.maxTouchStarts (10): Android's injector does not recycle
+        lifted pointer IDs during that interval. Exceeding it returns 409
+        touch_limit_reached without injecting or releasing retained pointers.
+        drag.remainingTouchStarts reports the remaining allowance. End and start
+        again to reset it; a complete ID replacement also lifts all before pressing.
+        Shell recycles lifted IDs and has no cumulative limit (maxTouchStarts is null).
         On completion, start/move leave it held; screenshots and UI reads remain
         available. No move request is necessary while observing. A move to the
-        same physical pixel waits for durationMs and extends the hold locally,
+        same pointer set at the same physical pixels waits for durationMs and extends the hold locally,
         without injecting an empty gesture (Android 9 rejects empty continuations).
         Coordinates are rounded to physical pixels; returned normalized point
-        reflects the rounded endpoint. end releases at the last endpoint for 60 ms.
+        reflects the rounded endpoint. end releases all pointers at their last endpoints.
         An executing segment cannot be paused instantly; use short segments when
         observations are needed. Moves have durationMs 50..5000, default 200.
         At most one session is active. Use one caller-generated dragId across
@@ -1304,7 +1320,7 @@ components:
     DeviceCapabilities:
       type: object
       description: Service capability at read time; specific apps may reject an action.
-      required: [screenCapture, coordinateGestures, continuousDrag, nodeActions, focusNavigation, focusBackend, nativeKeyInjection, appLaunch, textInput, globalActions, unlockToHome]
+      required: [screenCapture, coordinateGestures, continuousDrag, maxTouchPoints, maxTouchStarts, nodeActions, focusNavigation, focusBackend, nativeKeyInjection, appLaunch, textInput, globalActions, unlockToHome]
       properties:
         screenCapture:
           type: boolean
@@ -1315,6 +1331,15 @@ components:
         continuousDrag:
           type: boolean
           description: Capture and continuing gestures are active (accessibility API 26+ or shell API 22+).
+        maxTouchPoints:
+          type: integer
+          minimum: 0
+          description: Maximum active pointers in a continuous drag; 0 when unavailable. Accessibility uses GestureDescription.getMaxStrokeCount(); Shell currently limits to 10 for API consistency. Target apps may support fewer.
+        maxTouchStarts:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Cumulative new presses allowed before all pointers lift. Accessibility uses 10 (0 when unavailable); Shell has no cumulative limit and returns null.
         nodeActions:
           type: boolean
           description: Accessibility window-content capability is available.
@@ -1509,7 +1534,10 @@ components:
           enum: [BACK, HOME, RECENTS]
     DragStartRequest:
       type: object
-      required: [requestId, dragId, phase, frameId, point]
+      required: [requestId, dragId, phase, frameId]
+      oneOf:
+        - required: [point]
+        - required: [pointers]
       properties:
         instanceId:
           $ref: "#/components/schemas/InstanceId"
@@ -1528,9 +1556,14 @@ components:
           default: normalized
         point:
           $ref: "#/components/schemas/NormalizedPoint"
+        pointers:
+          $ref: "#/components/schemas/DragPointers"
     DragMoveRequest:
       type: object
-      required: [requestId, dragId, phase, frameId, point]
+      required: [requestId, dragId, phase, frameId]
+      oneOf:
+        - required: [point]
+        - required: [pointers]
       properties:
         instanceId:
           $ref: "#/components/schemas/InstanceId"
@@ -1550,11 +1583,29 @@ components:
           default: normalized
         point:
           $ref: "#/components/schemas/NormalizedPoint"
+        pointers:
+          $ref: "#/components/schemas/DragPointers"
         durationMs:
           type: integer
           minimum: 50
           maximum: 5000
           default: 200
+    DragPointer:
+      type: object
+      required: [id, point]
+      properties:
+        id:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+        point:
+          $ref: "#/components/schemas/NormalizedPoint"
+    DragPointers:
+      type: array
+      minItems: 1
+      description: Complete active set with unique IDs; count limited by capabilities.maxTouchPoints. Omitted IDs lift, new IDs press, retained IDs move together.
+      items:
+        $ref: "#/components/schemas/DragPointer"
     DragEndRequest:
       type: object
       required: [requestId, dragId, phase]
@@ -1570,7 +1621,7 @@ components:
           enum: [end]
     DragInfo:
       type: object
-      required: [dragId, phase, screenEpoch, source, point, expiresAt]
+      required: [dragId, phase, screenEpoch, source, point, pointers, remainingTouchStarts, expiresAt]
       properties:
         dragId:
           type: string
@@ -1589,6 +1640,16 @@ components:
               type: integer
         point:
           $ref: "#/components/schemas/NormalizedPoint"
+        pointers:
+          type: array
+          description: Last completed active pointer set; empty after end. During moving/ending these are the previous segment's endpoints.
+          items:
+            $ref: "#/components/schemas/DragPointer"
+        remainingTouchStarts:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Remaining new presses before all pointers lift, based on completed segments. Shell returns null. Movement and removal do not replenish it; lifting all resets it.
         expiresAt:
           type: string
           format: date-time
@@ -1596,10 +1657,18 @@ components:
           description: Idle release time estimate; null after explicit end.
     DragStatus:
       type: object
-      required: [available, active, idleTimeoutMs, drag]
+      required: [available, maxTouchPoints, maxTouchStarts, active, idleTimeoutMs, drag]
       properties:
         available:
           type: boolean
+        maxTouchPoints:
+          type: integer
+          minimum: 0
+        maxTouchStarts:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Cumulative new presses before all pointers lift; null for Shell.
         active:
           type: boolean
         idleTimeoutMs:

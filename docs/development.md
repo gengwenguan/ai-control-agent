@@ -95,11 +95,20 @@ python3 -m venv .venv
 .venv/bin/python -m playwright install chromium
 .venv/bin/python tests/integration/web_restart.py
 .venv/bin/python tests/integration/web_restart.py --phone
+.venv/bin/python tests/integration/web_multitouch.py
 ```
 
 Windows 对应使用 `.venv\Scripts\python.exe`。
 这些检查启动本地 HTTP 替身并验证真实 Web 资源的重启、拖动竞争和按需截图状态，
 不会操作真实设备。Linux 上 Chromium 还可能需要系统依赖，按 Playwright 的安装提示配置。
+
+`web_multitouch.py` 通过 Chromium 多点触摸事件验证三指/五指增减、十指上限、
+短暂第二指点击、移动合并、取消、退出释放、旧单指协议兼容，
+以及累计按下限额、服务端拒绝时保留已有触点和无限额后端的反复换指。
+`DragGestureTest.kt` 和 `DragGestureInstrumentedTest.kt` 覆盖续接段构造与触点替换规则；
+前者的 8 个用例随 JVM 单测运行。后者的 4 个设备用例需要 API 26+，
+使用真实 Android Path/StrokeDescription，当前未运行；
+浏览器替身通过不等于手机注入链路已验收。
 
 ## 实机验证
 

@@ -60,6 +60,8 @@ GET /api/v1/status
 | `capabilities.screenCapture` | 当前是否至少有一个截图后端可用 |
 | `capabilities.coordinateGestures` | API 24+，坐标点击和滑动需要可用截图后端及无障碍手势能力 |
 | `dragAvailable` | API 26+，按住、分段移动和松开依赖持续手势能力 |
+| `capabilities.maxTouchPoints` | 持续拖动的触点上限；当前为 10，后端不可用时为 0 |
+| `capabilities.maxTouchStarts` | 全部松开前累计按下次数上限；无障碍为 10，Shell 为 null（无累计上限） |
 | `textInputAvailable` | 整段文字输入依赖读取输入框的能力 |
 | `capture.available` | 当前是否可以响应新截图请求 |
 | `capture.active` | 截图后端已建立当前 screenEpoch，可发布帧；`projectionActive` 是兼容别名，不证明已有新画面 |
@@ -336,6 +338,15 @@ UI 与 JPEG 是独立观察，不是原子快照；页面动画、键盘展开�
 不要因点击发送时拿到旧截图而再次发送。
 
 ## 持续拖动速查
+
+支持多指：start/move 可用 `pointers:[{id,point},…]` 代替单指 point，
+每次 move 提交完整按住集合，已有 id 同步移动、新 id 按下、缺失 id 松开。
+上限读取 `capabilities.maxTouchPoints`，当前为 10；旧 point 等价于 id 0。
+无障碍全部松开前累计最多按下 `capabilities.maxTouchStarts`（10）次，
+剩余额度见 `drag.remainingTouchStarts`；超额返回 `touch_limit_reached`，
+此次请求不注入且原触点保持。end 后重新 start 可重置，Shell 无累计上限。
+end 释放全部手指，响应 drag.pointers 为空。不要为每个手指新建独立 dragId。
+触屏网页的持续拖动自动采用相同协议，抬起一指不影响其余手指。
 
 `swipe` 执行完即松开；需要按住并中途观察时使用 `drag` 的 start → move → end。
 start/move 使用当前有效帧，end 不需要截图；结束后通过 `/api/v1/drag` 确认已松开。

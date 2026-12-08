@@ -29,6 +29,7 @@ import site.gwghome.aicontrol.control.DragCommand
 import site.gwghome.aicontrol.control.DragController
 import site.gwghome.aicontrol.control.DragInfo
 import site.gwghome.aicontrol.control.DragPhase
+import site.gwghome.aicontrol.control.DragPointer
 import site.gwghome.aicontrol.control.FocusDirection
 import site.gwghome.aicontrol.control.NodeOperation
 import site.gwghome.aicontrol.control.UiNodeCondition
@@ -191,6 +192,8 @@ class ControlHttpServer(
                     .put("screenCapture", captureAvailable)
                     .put("coordinateGestures", captureAvailable && backend.isGestureAvailable)
                     .put("continuousDrag", captureAvailable && backend.isDragAvailable)
+                    .put("maxTouchPoints", backend.maxTouchPoints)
+                    .put("maxTouchStarts", backend.maxTouchStarts ?: JSONObject.NULL)
                     .put("nodeActions", backend.isUiAvailable)
                     .put("focusNavigation", profile.isTv && (backend.nativeKeyInjection || backend.isUiAvailable))
                     .put("focusBackend", backend.name)
@@ -774,6 +777,8 @@ class ControlHttpServer(
             Response.Status.OK,
             JSONObject()
                 .put("available", backend.isDragAvailable)
+                .put("maxTouchPoints", backend.maxTouchPoints)
+                .put("maxTouchStarts", backend.maxTouchStarts ?: JSONObject.NULL)
                 .put("active", drag != null)
                 .put("idleTimeoutMs", DragController.IDLE_TIMEOUT_MS)
                 .put("drag", drag?.let { dragJson(it) } ?: JSONObject.NULL),
@@ -802,17 +807,38 @@ class ControlHttpServer(
                 body.requireStrictString("frameId")
                 requireCurrentFrame(body)
             }
-            val point = if (frame == null) null else {
+            val pointers = if (frame == null) emptyList() else {
                 if (body.has("space") && body.requireStrictString("space") != "normalized") {
                     throw ApiProblem(
                         Response.Status.BAD_REQUEST, "unsupported_coordinate_space", "仅支持 normalized 坐标",
                     )
                 }
-                val raw = body.requireObject("point")
-                CoordinateMapper.normalizedToPixels(
-                    raw.requireNormalizedNumber("x"), raw.requireNormalizedNumber("y"),
-                    frame.sourceWidth, frame.sourceHeight,
-                )
+                fun mapPoint(raw: JSONObject) = CoordinateMapper.normalizedToPixels(
+                    raw.requireNormalizedNumber("x"), raw.requireNormalizedNumber("y"), frame.sourceWidth, frame.sourceHeight)
+                if (body.has("pointers")) {
+                    if (body.has("point")) {
+                        throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_pointers", "point 与 pointers 只能提供一个")
+                    }
+                    val raw = body.optJSONArray("pointers")
+                        ?: throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_pointers", "pointers 必须为数组")
+                    if (raw.length() !in 1..backend.maxTouchPoints) {
+                        throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_pointers",
+                            "pointers 数量必须为 1–${backend.maxTouchPoints}")
+                    }
+                    val result = (0 until raw.length()).map { index ->
+                        val pointer = raw.optJSONObject(index)
+                            ?: throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_pointers", "触点必须为对象")
+                        val id = (pointer.opt("id") as? Number)?.toDouble()
+                        if (id == null || !id.isFinite() || id % 1.0 != 0.0 || id !in 0.0..Int.MAX_VALUE.toDouble()) {
+                            throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_pointer_id", "触点 id 必须为非负 32 位整数")
+                        }
+                        DragPointer(id.toInt(), mapPoint(pointer.requireObject("point")))
+                    }
+                    if (result.map { it.id }.distinct().size != result.size) {
+                        throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_pointer_id", "触点 id 不能重复")
+                    }
+                    result
+                } else listOf(DragPointer(0, mapPoint(body.requireObject("point"))))
             }
             val duration = if (phase == DragPhase.MOVE && body.has("durationMs")) {
                 val number = body.get("durationMs") as? Number
@@ -828,7 +854,7 @@ class ControlHttpServer(
             } else {
                 200L
             }
-            val command = DragCommand(dragId, phase, point, frame, duration) {
+            val command = DragCommand(dragId, phase, pointers, frame, duration) {
                 val current = frameStore.status()
                 current.projectionActive && current.screenEpoch == frame?.screenEpoch
             }
@@ -874,6 +900,14 @@ class ControlHttpServer(
                     .put("x", drag.point.x.toDouble() / maxOf(1, drag.frame.sourceWidth - 1))
                     .put("y", drag.point.y.toDouble() / maxOf(1, drag.frame.sourceHeight - 1)),
             )
+            .put("pointers", JSONArray().apply {
+                drag.pointers.forEach { pointer ->
+                    put(JSONObject().put("id", pointer.id).put("point", JSONObject()
+                        .put("x", pointer.point.x.toDouble() / maxOf(1, drag.frame.sourceWidth - 1))
+                        .put("y", pointer.point.y.toDouble() / maxOf(1, drag.frame.sourceHeight - 1))))
+                }
+            })
+            .put("remainingTouchStarts", drag.remainingTouchStarts ?: JSONObject.NULL)
             .put(
                 "expiresAt",
                 drag.expiresAtMillis?.let { timestamp(it) } ?: JSONObject.NULL,
