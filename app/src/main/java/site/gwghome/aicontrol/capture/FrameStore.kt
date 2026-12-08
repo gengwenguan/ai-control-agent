@@ -12,6 +12,7 @@ data class ScreenFrame(
     val imageHeight: Int,
     val jpegQuality: Int,
     val jpeg: ByteArray,
+    val sampledAtMonotonicUs: Long? = null,
 )
 
 data class CaptureConfig(
@@ -117,6 +118,7 @@ class FrameStore(private val monotonicMillis: () -> Long = { System.nanoTime() /
         imageHeight: Int,
         jpegQuality: Int,
         jpeg: ByteArray,
+        sampledAtMonotonicUs: Long? = null,
     ): ScreenFrame? = synchronized(lock) {
         if (!projectionActive || screenEpoch != epoch) {
             return@synchronized null
@@ -134,6 +136,7 @@ class FrameStore(private val monotonicMillis: () -> Long = { System.nanoTime() /
             imageHeight = imageHeight,
             jpegQuality = jpegQuality,
             jpeg = jpeg,
+            sampledAtMonotonicUs = sampledAtMonotonicUs,
         )
         frames[frame.id] = frame
         lastPublishedAt = monotonicMillis()
@@ -160,6 +163,11 @@ class FrameStore(private val monotonicMillis: () -> Long = { System.nanoTime() /
 
     fun findReference(frameId: Long): FrameReference? = synchronized(lock) {
         references[frameId]
+    }
+
+    fun currentReference(epoch: Long): FrameReference? = synchronized(lock) {
+        if (!projectionActive || screenEpoch != epoch) null
+        else FrameReference(screenEpoch, sourceWidth, sourceHeight)
     }
 
     fun captureConfig(): CaptureConfig = synchronized(lock) {

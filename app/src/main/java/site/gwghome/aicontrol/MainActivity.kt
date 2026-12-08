@@ -444,7 +444,11 @@ class MainActivity : Activity() {
             Context.MEDIA_PROJECTION_SERVICE,
         ) as MediaProjectionManager
         try {
-            startActivityForResult(projectionManager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
+            val captureIntent = if (Build.VERSION.SDK_INT >= 34) {
+                projectionManager.createScreenCaptureIntent(
+                    android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else projectionManager.createScreenCaptureIntent()
+            startActivityForResult(captureIntent, REQUEST_SCREEN_CAPTURE)
         } catch (_: ActivityNotFoundException) {
             showUnavailable(getString(R.string.capture_unavailable))
         } catch (_: SecurityException) {

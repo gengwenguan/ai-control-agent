@@ -70,10 +70,11 @@ class DragGestureInstrumentedTest : AndroidTestCase() {
         if (Build.VERSION.SDK_INT < 26) return
         val previous = points(5)
         val start = DragGesture.segment(emptyList(), emptyMap(), previous, 60)
-        val end = DragGesture.segment(previous, start.continuing, emptyList(), 60)
+        val end = DragGesture.segment(previous, start.continuing, emptyList(), 20)
         assertEquals(5, end.gesture.strokeCount)
         assertTrue(end.continuing.isEmpty())
         for (i in previous.indices) {
+            assertEquals(20L, end.gesture.getStroke(i).duration)
             val path = Path().apply { moveTo(previous[i].point.x, previous[i].point.y) }
             try {
                 end.gesture.getStroke(i).continueStroke(path, 0, 60, true)

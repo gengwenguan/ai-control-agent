@@ -14,6 +14,7 @@ import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
@@ -31,10 +32,49 @@ class ScreenCaptureController(
     private val handler = Handler(thread.looper)
     private val released = AtomicBoolean(false)
     val demand = PhoneCaptureDemand(frameStore, onActivity = { handler.post(::updateCaptureActivity) })
+    val video = VideoStream(
+        onActivity = { handler.post(::updateCaptureActivity) },
+        onKeyFrame = { handler.post { runCatching { videoEncoder?.requestKeyFrame() } } },
+    )
+    private var videoEncoder: ScreenVideoEncoder? = null
+    private var videoGeneration = 0L
+    private var texturePending = false
+    private var lastVideoJpegAt = 0L
+    private val renderVideo = object : Runnable {
+        override fun run() {
+            if (released.get() || !video.active) return
+            val startedAt = SystemClock.uptimeMillis()
+            try {
+                val info = readDisplayInfo()
+                if (info != displayInfo) {
+                    reconfigure(info)
+                    return // Reconfiguration starts the new encoder's render loop.
+                }
+                val encoder = videoEncoder ?: return
+                val sampledAtNanos = System.nanoTime()
+                if (texturePending) {
+                    texturePending = false
+                    encoder.acquireFrame()
+                }
+                encoder.render(sampledAtNanos)
+                if (demand.schedule().mode != "on_demand" &&
+                    SystemClock.elapsedRealtime() - lastVideoJpegAt >= frameStore.captureConfig().frameIntervalMs) {
+                    encoder.snapshot()?.let { bitmap ->
+                        try { publishVideoJpeg(bitmap, info, sampledAtNanos / 1_000) } finally { bitmap.recycle() }
+                    }
+                }
+                // Processing is part of the frame interval, not an extra delay.
+                handler.postAtTime(this, startedAt + 33)
+            } catch (error: Exception) {
+                stopVideo(error)
+            }
+        }
+    }
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             if (released.compareAndSet(false, true)) {
                 demand.close()
+                video.close()
                 handler.post {
                     releaseResources(stopProjection = false)
                     onProjectionStopped()
@@ -50,7 +90,8 @@ class ScreenCaptureController(
     private var displayInfo: DisplayInfo? = null
     private var screenEpoch = 0L
     private var lastEncodedAt = 0L
-    private var pendingImage: Image? = null
+    private data class SampledImage(val image: Image, val sampledAtMonotonicUs: Long)
+    private var pendingImage: SampledImage? = null
     private var paddedBitmap: Bitmap? = null
     private var outputBitmap: Bitmap? = null
     private var outputCanvas: Canvas? = null
@@ -66,11 +107,11 @@ class ScreenCaptureController(
                     reconfigure(currentInfo)
                 } else {
                     lastEncodedAt = SystemClock.elapsedRealtime()
-                    encodeFrame(image, currentInfo)
+                    encodeFrame(image.image, currentInfo, image.sampledAtMonotonicUs)
                 }
             }
         } finally {
-            image.close()
+            image.image.close()
         }
     }
 
@@ -84,6 +125,7 @@ class ScreenCaptureController(
             return
         }
         demand.close()
+        video.close()
         handler.post {
             releaseResources(stopProjection = true)
             thread.quitSafely()
@@ -116,6 +158,29 @@ class ScreenCaptureController(
 
     private fun updateCaptureActivity() {
         if (released.get()) return
+        if (virtualDisplay == null) return
+        if (video.active) {
+            if (videoEncoder == null) {
+                try {
+                    val info = readDisplayInfo()
+                    if (info != displayInfo) reconfigure(info)
+                    startVideo(info)
+                } catch (error: Exception) {
+                    Log.w("ScreenCapture", "Cannot start AVC encoder", error)
+                    frameStore.recordCaptureError("视频编码不可用：${error.message}")
+                    video.disconnectAll()
+                    updateCaptureActivity()
+                }
+            }
+            return
+        }
+        if (videoEncoder != null) {
+            virtualDisplay?.surface = null
+            handler.removeCallbacks(renderVideo)
+            videoEncoder?.close()
+            videoEncoder = null
+            outputPaused = true
+        }
         if (demand.schedule().mode == "on_demand") {
             if (!outputPaused) {
                 virtualDisplay?.surface = null
@@ -128,11 +193,10 @@ class ScreenCaptureController(
                 val info = readDisplayInfo()
                 lastEncodedAt = 0L
                 if (info != displayInfo) reconfigure(info)
-                else {
-                    // Discard any pre-pause buffer before attaching the output.
-                    imageReader?.acquireLatestImage()?.close()
-                    virtualDisplay?.surface = imageReader?.surface
-                }
+                // Reconfiguration while paused also leaves the output detached.
+                // Discard any pre-pause buffer, then attach the current reader.
+                imageReader?.acquireLatestImage()?.close()
+                virtualDisplay?.surface = imageReader?.surface
                 outputPaused = false
             }
         }
@@ -158,14 +222,15 @@ class ScreenCaptureController(
         } catch (_: IllegalStateException) {
             null
         } ?: return
+        val sampledAtMonotonicUs = System.nanoTime() / 1_000
 
-        if (released.get() || reader !== imageReader || demand.schedule().mode == "on_demand") {
+        if (released.get() || videoEncoder != null || reader !== imageReader || demand.schedule().mode == "on_demand") {
             image.close()
             return
         }
         // Keep the newest image until it is due, including the final frame of an animation.
-        pendingImage?.close()
-        pendingImage = image
+        pendingImage?.image?.close()
+        pendingImage = SampledImage(image, sampledAtMonotonicUs)
         val interval = frameStore.captureConfig().frameIntervalMs
         val delay = (lastEncodedAt + interval - SystemClock.elapsedRealtime()).coerceAtLeast(0)
         handler.removeCallbacks(encodePendingFrame)
@@ -178,7 +243,10 @@ class ScreenCaptureController(
         val oldReader = imageReader
         val newReader = createImageReader(info)
         virtualDisplay?.resize(info.width, info.height, info.densityDpi)
-        virtualDisplay?.surface = newReader.surface
+        virtualDisplay?.surface = null
+        handler.removeCallbacks(renderVideo)
+        videoEncoder?.close()
+        videoEncoder = null
         imageReader = newReader
         displayInfo = info
         screenEpoch = frameStore.updateDisplay(
@@ -190,9 +258,52 @@ class ScreenCaptureController(
         lastEncodedAt = 0L
         oldReader?.setOnImageAvailableListener(null, null)
         oldReader?.close()
+        if (video.active) startVideo(info)
+        else virtualDisplay?.surface = if (outputPaused) null else newReader.surface
     }
 
-    private fun encodeFrame(image: Image, info: DisplayInfo) {
+    private fun startVideo(info: DisplayInfo) {
+        if (videoEncoder != null) return
+        clearPendingImage()
+        recycleBitmaps()
+        val generation = ++videoGeneration
+        texturePending = false
+        lastVideoJpegAt = 0L
+        val encoder = ScreenVideoEncoder(info.width, info.height, handler,
+            onFrameAvailable = { texturePending = true },
+            onAccessUnit = { timestamp, key, codec, data ->
+                videoEncoder?.let {
+                    video.publish(VideoFrame(generation, screenEpoch, info.width, info.height,
+                        it.width, it.height, codec, timestamp, key, data))
+                }
+            },
+            onError = ::stopVideo)
+        videoEncoder = encoder
+        virtualDisplay?.surface = encoder.surface
+        outputPaused = false
+        handler.removeCallbacks(renderVideo)
+        handler.post(renderVideo)
+    }
+
+    private fun stopVideo(error: Exception) {
+        Log.w("ScreenCapture", "Video encoding stopped", error)
+        frameStore.recordCaptureError("视频编码不可用：${error.message}")
+        video.disconnectAll()
+        updateCaptureActivity()
+    }
+
+    private fun publishVideoJpeg(bitmap: Bitmap, info: DisplayInfo, sampledAtMonotonicUs: Long) {
+        val config = frameStore.captureConfig()
+        jpegStream.reset()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, config.jpegQuality, jpegStream)
+        frameStore.publishFrame(screenEpoch, System.currentTimeMillis(), info.width, info.height,
+            info.rotation, info.densityDpi, bitmap.width, bitmap.height, config.jpegQuality, jpegStream.toByteArray(),
+            sampledAtMonotonicUs = sampledAtMonotonicUs)
+        lastVideoJpegAt = SystemClock.elapsedRealtime()
+        demand.framePublished()
+    }
+
+    private fun encodeFrame(image: Image, info: DisplayInfo, sampledAtMonotonicUs: Long) {
         val capturedAtMillis = System.currentTimeMillis()
         val config = frameStore.captureConfig()
         val plane = image.planes.firstOrNull() ?: return
@@ -245,6 +356,7 @@ class ScreenCaptureController(
             imageHeight = outputHeight,
             jpegQuality = config.jpegQuality,
             jpeg = jpeg,
+            sampledAtMonotonicUs = sampledAtMonotonicUs,
         )
         demand.framePublished()
     }
@@ -263,6 +375,10 @@ class ScreenCaptureController(
     }
 
     private fun releaseResources(stopProjection: Boolean) {
+        handler.removeCallbacks(renderVideo)
+        virtualDisplay?.surface = null
+        videoEncoder?.close()
+        videoEncoder = null
         clearPendingImage()
         recycleBitmaps()
         imageReader?.setOnImageAvailableListener(null, null)
@@ -279,7 +395,7 @@ class ScreenCaptureController(
 
     private fun clearPendingImage() {
         handler.removeCallbacks(encodePendingFrame)
-        pendingImage?.close()
+        pendingImage?.image?.close()
         pendingImage = null
     }
 

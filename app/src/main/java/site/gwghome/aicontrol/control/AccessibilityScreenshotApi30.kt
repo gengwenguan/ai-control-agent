@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.Display
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
@@ -18,6 +19,7 @@ data class AccessibilityScreenshotImage(
     val imageWidth: Int,
     val imageHeight: Int,
     val jpeg: ByteArray,
+    val sampledAtMonotonicUs: Long? = null,
 )
 
 class AccessibilityScreenshotException(val errorCode: Int) :
@@ -36,11 +38,18 @@ object AccessibilityScreenshotApi30 {
         executor: Executor,
         complete: (Result<AccessibilityScreenshotImage>) -> Unit,
     ) {
+        val requestedAtUptimeMs = SystemClock.uptimeMillis()
         service.takeScreenshot(
             Display.DEFAULT_DISPLAY,
             executor,
             object : AccessibilityService.TakeScreenshotCallback {
                 override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                    val callbackAtMonotonicUs = System.nanoTime() / 1_000
+                    val callbackAtUptimeMs = SystemClock.uptimeMillis()
+                    // ScreenshotResult uses uptimeMillis; convert at callback, before bitmap/JPEG work.
+                    val sampledAtMonotonicUs = screenshot.timestamp
+                        .takeIf { it in requestedAtUptimeMs..callbackAtUptimeMs }
+                        ?.let { callbackAtMonotonicUs - (callbackAtUptimeMs - it) * 1_000 }
                     val buffer = screenshot.hardwareBuffer
                     try {
                         val source = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
@@ -75,6 +84,7 @@ object AccessibilityScreenshotApi30 {
                                                 imageWidth = outputWidth,
                                                 imageHeight = outputHeight,
                                                 jpeg = stream.toByteArray(),
+                                                sampledAtMonotonicUs = sampledAtMonotonicUs,
                                             ),
                                         ),
                                     )

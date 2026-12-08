@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
+import fi.iki.elonen.NanoWSD
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -15,6 +16,7 @@ import site.gwghome.aicontrol.capture.FrameReference
 import site.gwghome.aicontrol.capture.FrameStore
 import site.gwghome.aicontrol.capture.ScreenFrame
 import site.gwghome.aicontrol.capture.CaptureDemand
+import site.gwghome.aicontrol.capture.VideoStream
 import site.gwghome.aicontrol.DeviceProfile
 import site.gwghome.aicontrol.BuildConfig
 import site.gwghome.aicontrol.control.AccessibilityBridge
@@ -65,7 +67,8 @@ class ControlHttpServer(
     private val assetLoader: ((String) -> ByteArray)? = null,
     private val captureDemand: (() -> CaptureDemand?)? = null,
     private val httpsStatus: (() -> JSONObject?)? = null,
-) : NanoHTTPD(host, port) {
+    private val videoStream: (() -> VideoStream?)? = null,
+) : NanoWSD(host, port) {
     private val appContext = context.applicationContext ?: context
     private val profile = DeviceProfile.detect(appContext)
     private val appCatalog = AppCatalog(appContext)
@@ -73,13 +76,48 @@ class ControlHttpServer(
     private val inFlightRequestIds = mutableSetOf<String>()
     private val completedActions = LinkedHashMap<String, ApiResult>()
     private val instanceId = UUID.randomUUID().toString()
+    private val connectionSocket = ThreadLocal<Socket>()
+
+    internal fun executeConnection(socket: Socket, input: InputStream, temporary: TempFileManager) {
+        connectionSocket.set(socket)
+        try {
+            // NanoWSD writes frame-header bytes separately, then flushes each complete frame.
+            HTTPSession(temporary, input, socket.getOutputStream().buffered()).execute()
+        } finally {
+            connectionSocket.remove()
+        }
+    }
+
+    override fun openWebSocket(handshake: IHTTPSession): WebSocket =
+        if (handshake.uri == "/api/v1/control") {
+            ControlWebSocket(handshake, requireNotNull(connectionSocket.get()), instanceId, this, backend)
+        } else {
+            VideoWebSocket(handshake, requireNotNull(connectionSocket.get()), instanceId,
+                requireNotNull(videoStream?.invoke()))
+        }
 
     override fun createClientHandler(acceptSocket: Socket, inputStream: InputStream): ClientHandler =
         NoReverseDnsClientHandler(inputStream, acceptSocket)
 
     override fun serve(session: IHTTPSession): Response {
         return try {
-            route(session)
+            if (isWebsocketRequested(session)) {
+                val socket = connectionSocket.get()
+                val origin = session.headers["origin"]
+                val expected = "https://${session.headers["host"]}"
+                when {
+                    session.method != Method.GET || session.uri !in setOf("/api/v1/screen/video", "/api/v1/control") ->
+                        problemResponse(ApiProblem(Response.Status.NOT_FOUND, "not_found", "接口不存在"))
+                    socket !is javax.net.ssl.SSLSocket ->
+                        problemResponse(ApiProblem(Response.Status.BAD_REQUEST, "wss_required", "长连接需要 HTTPS/WSS"))
+                    origin != expected ->
+                        problemResponse(ApiProblem(Response.Status.FORBIDDEN, "invalid_origin", "长连接仅接受同源页面"))
+                    session.uri == "/api/v1/screen/video" &&
+                        (profile.isTv || videoStream?.invoke() == null || !frameStore.status().projectionActive) ->
+                        problemResponse(ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "video_unavailable", "视频需要手机录屏授权"))
+                    else -> super.serve(session)
+                }
+            } else route(session)
         } catch (problem: ApiProblem) {
             problemResponse(problem)
         } catch (_: JSONException) {
@@ -149,31 +187,24 @@ class ControlHttpServer(
                 updateCaptureConfigResponse(session)
             session.method == Method.GET && path == "/api/v1/openapi.yaml" ->
                 assetResponse("openapi.yaml", "application/yaml; charset=utf-8")
-            session.method == Method.POST && path == "/api/v1/actions/tap" ->
-                tapResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/swipe" ->
-                swipeResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/drag" ->
-                dragResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/global" ->
-                globalActionResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/unlock" ->
-                unlockResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/text" ->
-                textInputResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/node" ->
-                nodeActionResponse(session)
-            session.method == Method.POST && path == "/api/v1/actions/focus" ->
-                focusActionResponse(session)
-            session.method == Method.POST && path == LAUNCH_APP_PATH ->
-                launchAppResponse(session)
+            session.method == Method.POST && path in ACTION_PATHS -> {
+                val body = readJsonBody(session)
+                apiResultResponse(executeOnce(requireRequestId(body)) { executeAction(path, body) })
+            }
             else -> problemResponse(
                 ApiProblem(Response.Status.NOT_FOUND, "not_found", "接口不存在"),
             )
         }
     }
 
-    private fun statusResponse(): Response = jsonResponse(Response.Status.OK, statusJson())
+    private fun statusResponse(): Response {
+        val receiveTimeUs = System.nanoTime() / 1_000
+        val body = statusJson()
+        body.put("clock", JSONObject()
+            .put("receiveTimeUs", receiveTimeUs.toString())
+            .put("sendTimeUs", (System.nanoTime() / 1_000).toString()))
+        return jsonResponse(Response.Status.OK, body)
+    }
 
     private fun statusJson(): JSONObject {
         val demand = captureDemand?.invoke()
@@ -190,6 +221,7 @@ class ControlHttpServer(
                 "capabilities",
                 JSONObject()
                     .put("screenCapture", captureAvailable)
+                    .put("screenVideo", !profile.isTv && videoStream?.invoke() != null && capture.projectionActive)
                     .put("coordinateGestures", captureAvailable && backend.isGestureAvailable)
                     .put("continuousDrag", captureAvailable && backend.isDragAvailable)
                     .put("maxTouchPoints", backend.maxTouchPoints)
@@ -214,6 +246,12 @@ class ControlHttpServer(
             .put("uiAvailable", backend.isUiAvailable)
             .put("dragAvailable", backend.isDragAvailable)
             .put("capture", captureJson(capture, demand, schedule))
+            .put("video", JSONObject()
+                .put("available", !profile.isTv && videoStream?.invoke() != null && capture.projectionActive)
+                .put("active", videoStream?.invoke()?.active == true)
+                .put("subscribers", videoStream?.invoke()?.subscriberCount ?: 0)
+                .put("url", "/api/v1/screen/video").put("transport", "wss")
+                .put("codec", "h264").put("maxFps", 30).put("maxDimension", 1280))
             .put(
                 "server",
                 JSONObject()
@@ -380,10 +418,9 @@ class ControlHttpServer(
             }
         }
 
-    private fun nodeActionResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun nodeActionResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        return apiResultResponse(executeOnce(requestId) {
+        return run {
             val operation = try {
                 NodeOperation.valueOf(body.requireStrictString("action").uppercase())
             } catch (_: IllegalArgumentException) {
@@ -398,13 +435,12 @@ class ControlHttpServer(
             }
             val packageName = body.optionalUiString("packageName", allowEmpty = false)
             actionResult(requestId, awaitAction(backend.node(operation, selector, packageName)))
-        })
+        }
     }
 
-    private fun focusActionResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun focusActionResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        return apiResultResponse(executeOnce(requestId) {
+        return run {
             if (!profile.isTv) {
                 throw ApiProblem(Response.Status.CONFLICT, "unsupported_device", "焦点方向导航仅在 TV 模式开放")
             }
@@ -417,7 +453,7 @@ class ControlHttpServer(
             }
             val packageName = body.optionalUiString("packageName", allowEmpty = false)
             actionResult(requestId, awaitAction(backend.focus(direction, packageName)))
-        })
+        }
     }
 
     private fun awaitAction(
@@ -530,10 +566,9 @@ class ControlHttpServer(
         )
     }
 
-    private fun launchAppResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun launchAppResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        val result = executeOnce(requestId) {
+        return run {
             val packageName = body.requireString("packageName")
             val intent = appCatalog.launchIntent(packageName) ?: throw ApiProblem(
                 Response.Status.NOT_FOUND,
@@ -543,13 +578,11 @@ class ControlHttpServer(
             val outcome = awaitAction(backend.launchApp(intent))
             actionResult(requestId, outcome, packageName)
         }
-        return apiResultResponse(result)
     }
 
-    private fun textInputResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun textInputResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        val result = executeOnce(requestId) {
+        return run {
             if (!body.has("text") || body.isNull("text")) {
                 throw ApiProblem(Response.Status.BAD_REQUEST, "missing_field", "缺少字段：text")
             }
@@ -576,7 +609,6 @@ class ControlHttpServer(
             }
             actionResult(requestId, outcome)
         }
-        return apiResultResponse(result)
     }
 
     private fun captureConfigResponse(): Response =
@@ -670,10 +702,9 @@ class ControlHttpServer(
             addHeader("X-Frame-Metadata", frameJson(frame).toString())
         }
 
-    private fun tapResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun tapResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        val result = executeOnce(requestId) {
+        return run {
             requireGestureSupport(continuous = false)
             val frame = requireCurrentFrame(body)
             requireNormalizedSpace(body)
@@ -687,13 +718,11 @@ class ControlHttpServer(
             val outcome = awaitAction(backend.tap(mapped))
             actionResult(requestId, outcome)
         }
-        return apiResultResponse(result)
     }
 
-    private fun swipeResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun swipeResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        val result = executeOnce(requestId) {
+        return run {
             requireGestureSupport(continuous = false)
             val frame = requireCurrentFrame(body)
             requireNormalizedSpace(body)
@@ -726,13 +755,11 @@ class ControlHttpServer(
             )
             actionResult(requestId, outcome)
         }
-        return apiResultResponse(result)
     }
 
-    private fun globalActionResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun globalActionResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        val result = executeOnce(requestId) {
+        return run {
             val actionName = body.requireString("action").uppercase()
             val action = when (actionName) {
                 "BACK" -> AccessibilityService.GLOBAL_ACTION_BACK
@@ -747,7 +774,6 @@ class ControlHttpServer(
             val outcome = awaitAction(backend.global(action))
             actionResult(requestId, outcome)
         }
-        return apiResultResponse(result)
     }
 
     private fun deviceStateJson(): JSONObject {
@@ -758,17 +784,16 @@ class ControlHttpServer(
             .put("keyguardSecure", state.keyguardSecure)
     }
 
-    private fun unlockResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun unlockResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
-        return apiResultResponse(executeOnce(requestId) {
+        return run {
             if (profile.isTv) {
                 throw ApiProblem(Response.Status.CONFLICT, "unsupported_device", "唤醒解锁到主屏幕仅在手机模式开放")
             }
             val outcome = awaitAction(backend.unlockToHome(), UnlockController.TIMEOUT_MS + ACTION_TIMEOUT_MILLIS)
             val result = actionResult(requestId, outcome)
             result.copy(body = JSONObject(result.body).put("deviceState", deviceStateJson()).toString())
-        })
+        }
     }
 
     private fun dragStatusResponse(): Response {
@@ -785,11 +810,20 @@ class ControlHttpServer(
         )
     }
 
-    private fun dragResponse(session: IHTTPSession): Response {
-        val body = readJsonBody(session)
+    private fun dragResult(body: JSONObject): ApiResult {
         body.requireStrictString("requestId")
         val requestId = requireRequestId(body)
-        val result = executeOnce(requestId) {
+        val command = parseDrag(body)
+        val outcome = awaitAction(
+            backend.drag(command),
+            timeoutMs = command.durationMs + ACTION_TIMEOUT_MILLIS,
+            timeoutDetail = "拖动请求等待超时，请读取 /api/v1/drag；未执行的请求已取消，已开始的拖动正在清理",
+            interruptedDetail = "拖动请求已中断，请读取 /api/v1/drag；未执行的请求已取消，已开始的拖动正在清理",
+        )
+        return actionResult(requestId, outcome)
+    }
+
+    private fun parseDrag(body: JSONObject): DragCommand {
             requireGestureSupport(continuous = true)
             val dragId = body.requireStrictString("dragId")
             if (!REQUEST_ID_REGEX.matches(dragId)) {
@@ -804,7 +838,7 @@ class ControlHttpServer(
                 )
             }
             val frame = if (phase == DragPhase.END) null else {
-                body.requireStrictString("frameId")
+                if (body.has("frameId")) body.requireStrictString("frameId")
                 requireCurrentFrame(body)
             }
             val pointers = if (frame == null) emptyList() else {
@@ -844,29 +878,20 @@ class ControlHttpServer(
                 val number = body.get("durationMs") as? Number
                 val value = number?.toDouble()
                 if (value == null || !value.isFinite() ||
-                    value % 1.0 != 0.0 || value !in 50.0..5000.0
+                    value % 1.0 != 0.0 || value !in 32.0..5000.0
                 ) {
                     throw ApiProblem(
-                        Response.Status.BAD_REQUEST, "invalid_duration", "durationMs 必须为 50–5000 的整数",
+                        Response.Status.BAD_REQUEST, "invalid_duration", "durationMs 必须为 32–5000 的整数",
                     )
                 }
                 value.toLong()
             } else {
                 200L
             }
-            val command = DragCommand(dragId, phase, pointers, frame, duration) {
+            return DragCommand(dragId, phase, pointers, frame, duration) {
                 val current = frameStore.status()
                 current.projectionActive && current.screenEpoch == frame?.screenEpoch
             }
-            val outcome = awaitAction(
-                backend.drag(command),
-                timeoutMs = duration + ACTION_TIMEOUT_MILLIS,
-                timeoutDetail = "拖动请求等待超时，请读取 /api/v1/drag；未执行的请求已取消，已开始的拖动正在清理",
-                interruptedDetail = "拖动请求已中断，请读取 /api/v1/drag；未执行的请求已取消，已开始的拖动正在清理",
-            )
-            actionResult(requestId, outcome)
-        }
-        return apiResultResponse(result)
     }
 
     private fun requireGestureSupport(continuous: Boolean) {
@@ -937,6 +962,12 @@ class ControlHttpServer(
     }
 
     private fun executeOnce(requestId: String, block: () -> ApiResult): ApiResult {
+        reserveAction(requestId)?.let { return it }
+        return completeAction(requestId, actionAttempt(block))
+    }
+
+    /** Reserve on receipt, so HTTP retries cannot execute an action still queued on WSS. */
+    internal fun reserveAction(requestId: String): ApiResult? {
         synchronized(actionLock) {
             completedActions[requestId]?.let { return it }
             if (!inFlightRequestIds.add(requestId)) {
@@ -947,27 +978,78 @@ class ControlHttpServer(
                 )
             }
         }
+        return null
+    }
 
+    internal fun actionAttempt(block: () -> ApiResult): ApiResult =
         try {
-            val result = try {
-                block()
-            } catch (problem: ApiProblem) {
-                problem.toApiResult()
-            }
-            synchronized(actionLock) {
-                completedActions[requestId] = result
-                while (completedActions.size > MAX_COMPLETED_ACTIONS) {
-                    completedActions.remove(completedActions.entries.first().key)
-                }
-                inFlightRequestIds.remove(requestId)
-            }
-            return result
-        } finally {
-            synchronized(actionLock) { inFlightRequestIds.remove(requestId) }
+            block()
+        } catch (problem: ApiProblem) {
+            problem.toApiResult()
+        } catch (_: JSONException) {
+            controlProblem(Response.Status.BAD_REQUEST, "invalid_json", "请求体不是有效的 JSON")
+        } catch (_: Exception) {
+            controlProblem(Response.Status.INTERNAL_ERROR, "internal_error", "请求执行失败")
         }
+
+    internal fun completeAction(requestId: String, result: ApiResult): ApiResult {
+        synchronized(actionLock) {
+            completedActions[requestId] = result
+            while (completedActions.size > MAX_COMPLETED_ACTIONS) {
+                completedActions.remove(completedActions.entries.first().key)
+            }
+            inFlightRequestIds.remove(requestId)
+        }
+        return result
+    }
+
+    internal fun controlProblem(status: Response.Status, code: String, detail: String): ApiResult =
+        ApiProblem(status, code, detail).toApiResult()
+
+    internal fun prepareControlRequest(message: JSONObject): ControlRequest {
+        val path = message.requireStrictString("path")
+        if (path !in ACTION_PATHS) throw ApiProblem(Response.Status.NOT_FOUND, "not_found", "接口不存在")
+        val body = message.requireObject("body")
+        body.requireStrictString("requestId")
+        body.requireStrictString("instanceId")
+        val requestId = requireRequestId(body)
+        return ControlRequest(requestId, path, body, null, null, null, false)
+    }
+
+    internal fun validateControlRequest(request: ControlRequest): ControlRequest {
+        val boundary = request.body.optionalUiBoolean("boundary") ?: false
+        val drag = if (request.path == "/api/v1/actions/drag") parseDrag(request.body) else null
+        return request.copy(phase = drag?.phase, dragId = drag?.dragId, group =
+            drag?.frame?.let {
+                ControlMoveGroup(drag.dragId, it.screenEpoch, it.sourceWidth, it.sourceHeight,
+                    drag.pointers.map { pointer -> pointer.id })
+            }, boundary = boundary)
+    }
+
+    internal fun executeAction(path: String, body: JSONObject): ApiResult = when (path) {
+        "/api/v1/actions/tap" -> tapResult(body)
+        "/api/v1/actions/swipe" -> swipeResult(body)
+        "/api/v1/actions/drag" -> dragResult(body)
+        "/api/v1/actions/global" -> globalActionResult(body)
+        "/api/v1/actions/unlock" -> unlockResult(body)
+        "/api/v1/actions/text" -> textInputResult(body)
+        "/api/v1/actions/node" -> nodeActionResult(body)
+        "/api/v1/actions/focus" -> focusActionResult(body)
+        LAUNCH_APP_PATH -> launchAppResult(body)
+        else -> controlProblem(Response.Status.NOT_FOUND, "not_found", "接口不存在")
     }
 
     private fun requireCurrentFrame(body: JSONObject): FrameReference {
+        if (body.has("screenEpoch")) {
+            if (body.has("frameId")) throw ApiProblem(Response.Status.BAD_REQUEST,
+                "invalid_frame_reference", "frameId 与 screenEpoch 只能提供一个")
+            if (!body.has("instanceId")) throw ApiProblem(Response.Status.BAD_REQUEST,
+                "missing_field", "视频画面引用必须提供 instanceId")
+            val epoch = body.requireStrictString("screenEpoch").toLongOrNull()
+                ?: throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_screen_epoch", "screenEpoch 必须为十进制字符串")
+            return frameStore.currentReference(epoch) ?: throw ApiProblem(Response.Status.CONFLICT,
+                "stale_screen", "屏幕尺寸、方向或录屏授权已经变化")
+        }
         val rawFrameId = body.requireString("frameId")
         val frameId = rawFrameId.toLongOrNull() ?: throw ApiProblem(
             Response.Status.BAD_REQUEST,
@@ -1079,6 +1161,9 @@ class ControlHttpServer(
             .put("frameId", frame.id.toString())
             .put("screenEpoch", frame.screenEpoch.toString())
             .put("capturedAt", timestamp(frame.capturedAtMillis))
+            .apply {
+                frame.sampledAtMonotonicUs?.let { put("sampledAtMonotonicUs", it.toString()) }
+            }
             .put(
                 "source",
                 JSONObject()
@@ -1179,8 +1264,7 @@ class ControlHttpServer(
             try {
                 outputStream = acceptSocket.getOutputStream()
                 // The InetAddress overload performs a blocking reverse DNS lookup.
-                val session = HTTPSession(tempFileManager, inputStream, outputStream)
-                session.execute()
+                executeConnection(acceptSocket, inputStream, tempFileManager)
             } catch (exception: Exception) {
                 if (exception !is SocketException && exception !is SocketTimeoutException) {
                     Log.w(TAG, "HTTP client connection ended unexpectedly", exception)
@@ -1246,7 +1330,7 @@ class ControlHttpServer(
         return value
     }
 
-    private data class ApiResult(
+    internal data class ApiResult(
         val status: Response.Status,
         val body: String,
         val mimeType: String = "application/json; charset=utf-8",
@@ -1285,6 +1369,8 @@ class ControlHttpServer(
         private const val WEB_JS_MARKER = "/*__PHONE_APP_JS__*/"
         private val FRAME_PATH_REGEX = Regex("^/api/v1/frames/(\\d+)\\.jpg$")
         private val REQUEST_ID_REGEX = Regex("^[A-Za-z0-9._:-]{1,128}$")
+        private val ACTION_PATHS = setOf("tap", "swipe", "drag", "global", "unlock", "text", "node", "focus", "launch")
+            .map { "/api/v1/actions/$it" }.toSet()
         private const val MAX_REQUEST_BYTES = 16 * 1024L
         private const val MAX_COMPLETED_ACTIONS = 256
         private const val MIN_JPEG_QUALITY = 20

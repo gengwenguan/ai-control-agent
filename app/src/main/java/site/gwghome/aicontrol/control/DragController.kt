@@ -118,7 +118,11 @@ class DragController(
         }
 
         val target = if (command.phase == DragPhase.END) emptyList() else command.pointers.map(::roundedPointer)
-        val duration = if (command.phase == DragPhase.MOVE) command.durationMs else CONTACT_DURATION_MS
+        val duration = when (command.phase) {
+            DragPhase.START -> CONTACT_DURATION_MS
+            DragPhase.MOVE -> command.durationMs
+            DragPhase.END -> RELEASE_DURATION_MS
+        }
         val ending = command.phase == DragPhase.END
         if (command.phase == DragPhase.MOVE &&
             DragGesture.touchStarts(active.pointers, target, active.touchStarts) > GestureDescription.getMaxStrokeCount()) {
@@ -151,6 +155,29 @@ class DragController(
                 if (result.code == ActionResultCode.COMPLETED) {
                     dispatchSegment(service, active, target, duration, false, complete)
                 } else complete(result)
+            }
+        } else if (command.phase == DragPhase.MOVE &&
+            Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.P &&
+            duration in 32L..64L && active.pointers.map { it.id }.toSet() == target.map { it.id }.toSet()) {
+            // The final sample gap stays above Android 9's 20 ms extrapolation
+            // window and below its 40 ms velocity-history reset.
+            val initialDuration = duration - 28
+            val fraction = initialDuration.toFloat() / duration
+            val middle = target.map { next ->
+                val from = active.pointers.first { it.id == next.id }.point
+                roundedPointer(next.copy(point = PixelPoint(
+                    from.x + (next.point.x - from.x) * fraction,
+                    from.y + (next.point.y - from.y) * fraction,
+                )))
+            }
+            if (middle.associateBy { it.id } == active.pointers.associateBy { it.id } || middle == target) {
+                dispatchSegment(service, active, target, duration, false, complete)
+            } else {
+                dispatchSegment(service, active, middle, initialDuration, false) { result ->
+                    if (result.code == ActionResultCode.COMPLETED) {
+                        dispatchSegment(service, active, target, 28, false, complete)
+                    } else complete(result)
+                }
             }
         } else {
             dispatchSegment(service, active, target, duration, ending, complete)
@@ -261,7 +288,8 @@ class DragController(
 
     companion object {
         const val IDLE_TIMEOUT_MS = 30_000L
-        private const val CONTACT_DURATION_MS = 60L
+        private const val CONTACT_DURATION_MS = 16L
+        private const val RELEASE_DURATION_MS = 20L
         private const val MONITOR_INTERVAL_MS = 500L
         private const val CALLBACK_GRACE_MS = 2000L
     }

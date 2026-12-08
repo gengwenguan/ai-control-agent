@@ -52,6 +52,13 @@ HTTP 服务、无障碍连接和 MediaProjection 授权是独立状态。无障�
 `ControlHttpsServer` 监听 9443 并委托同一个 HTTP 路由对象，动作缓存、instanceId、
 控制后端和 FrameStore 都不重复创建；新接受连接使用当前 SSLContext。
 服务停止同时结束 HTTPS 监听，TV/独立 Shell 不挂接该客户端。
+
+HTTPS Web 的动作使用独立 `/api/v1/control` WSS；视频仍在 `/api/v1/screen/video`。
+两者共用证书和监听，控制连接不依赖录屏。HTTP 与 WSS 复用动作解析、校验和结果缓存，
+WSS 在入队时预留 requestId，防止跨通道重试让尚未执行的动作提前执行。
+`ControlCommandQueue` 限制待处理消息为 64，替代的普通移动仍保留回执；
+触点变化、明确边界和其他动作保持顺序。独立 worker 等待 Android 完成并写回执，
+读消息线程不等待手势。断线中断 worker，取消待执行请求，释放本连接成功按下的拖动。
 配置入口位于原生首页可选增强，公共状态仅有 `https.enabled/active/port/state`。
 证书 Token 只鉴权到 Hub，不改变控制接口的无鉴权状态。
 
@@ -156,10 +163,29 @@ ADB 失败按 30/60/120/240 秒退避。手动部署与守护恢复共用串行�
 最新截图请求触发一帧采集；并发请求合并，配置间隔内复用刚生成的帧。
 健康检查、状态、控件查询和普通动作不激活截图。
 
-手机 MediaProjection 无请求时解绑虚拟屏幕输出并保留授权；无障碍截图只按请求执行；
+手机 MediaProjection 无截图请求且无视频订阅时解绑虚拟屏幕输出并保留授权；无障碍截图只按请求执行；
 电视 Shell 截图线程无请求时阻塞等待，不再产生空闲心跳帧。
 最新截图请求最多等待 3 秒新帧。验证采集健康时应主动请求并检查新画面是否产生，
 不能仅凭 `projectionActive:true` 判定截图仍在更新。
+
+手机 Web 的视频模式使用 H.264 + WSS + WebCodecs。一个 MediaProjection 会话只创建一次
+VirtualDisplay，JPEG 模式连接 ImageReader，视频模式连接 EGL SurfaceTexture；
+旋转通过 resize/setSurface 复用虚拟屏幕。视频期间 AI 截图从同一纹理按需读回，
+不申请第二个 VirtualDisplay。最后一个订阅退出停止编码而保留录屏授权。
+视频按每轮开始时间加 33 ms 调度，采集、绘制和按需 JPEG 的处理时间计入帧间隔。
+MediaCodec 使用同一采集 Looper 的异步回调，编码完成后直接发布，不等下一轮绘制出队；
+关闭编码器后忽略迟到回调，输出处理失败先释放当前 buffer，再走原有断开与截图恢复流程。
+编码目标码率为 700 kbps。每连接保留最多 3 帧未确认数据，客户端绘制或丢弃后累计确认；
+发送额度覆盖 TCP 缓冲和客户端解码，等待不占用采集线程。超过 250 ms 的待发帧清队列并等 IDR，
+3 秒未确认（含写阻塞）断开；浏览器在解码和绘制前，以会话最佳到达偏移检查
+额外传送 / 解码延迟的 250 ms 预算，不将其解释为绝对端到端延迟。
+无新画面 1 秒后暂停坐标操作并释放触点；连接失败或无画面 4 秒时最多恢复 3 次，
+间隔为 0.5 / 1 / 2 秒，稳定出画 5 秒后重置预算。连续失败才回退截图；
+授权停止或解码不支持直接回退。手动截图、隐藏 / 离开和实例变化取消旧重连，
+恢复不重放原有按下或移动。
+视频版本与屏幕 epoch 分开：编码重启改变 generation，原始几何变化改变 screenEpoch。
+视频不占用 JPEG 的帧引用缓存，坐标引用用已显示画面的 screenEpoch 与 instanceId；
+服务器使用已保存的源尺寸映射，旧 epoch 被拒绝。原有 frameId 调用兼容。
 
 精确字段与约束见 [OpenAPI](openapi.yaml)；
 线程、缓存和电视恢复细节见 [电视服务详细架构](tv-service-architecture.md)。

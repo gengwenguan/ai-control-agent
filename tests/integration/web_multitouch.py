@@ -8,6 +8,9 @@ from http.server import ThreadingHTTPServer
 
 from playwright.sync_api import sync_playwright
 import web_restart
+import control_fixture
+
+WSS = False
 
 
 class Fixture:
@@ -27,11 +30,22 @@ class Fixture:
         cls.touch_starts = 0
         cls.gate.set()
         cls.start_seen.clear()
+        cls.wss_actions = 0
+        cls.http_actions = []
+        cls.outstanding = 0
+        cls.max_outstanding = 0
+        cls.move_delay = 0
+        cls.supersede = False
+        cls.superseded = 0
+        cls.drop_reply = False
 
 
 class Handler(web_restart.Handler):
     def do_GET(self):
-        if self.path == "/api/v1/drag":
+        if WSS and self.path == "/api/v1/control":
+            self.instance = web_restart.Fixture.instance
+            control_fixture.serve_control(self, Fixture, self.instance)
+        elif self.path == "/api/v1/drag":
             self.instance = web_restart.Fixture.instance
             self.respond(json.dumps({"active": Fixture.drag_id is not None,
                                      "drag": {"dragId": Fixture.drag_id}}).encode())
@@ -41,6 +55,8 @@ class Handler(web_restart.Handler):
     def do_POST(self):
         self.instance = web_restart.Fixture.instance
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith("/api/v1/actions/"):
+            Fixture.http_actions.append({"path": self.path, **body})
         if self.path != "/api/v1/actions/drag":
             if "/actions/" in self.path:
                 Fixture.actions.append({"path": self.path, **body})
@@ -51,6 +67,12 @@ class Handler(web_restart.Handler):
         Fixture.actions.append(body)
         with Fixture.action_lock:
             self.drag(body)
+
+    def respond(self, body, mime="application/json", code=200, headers=None):
+        if hasattr(self, "ws_reply"):
+            self.ws_reply(body, code=code)
+        else:
+            super().respond(body, mime, code, headers)
 
     def drag(self, body):
         if body["phase"] == "start":
@@ -94,6 +116,7 @@ class WebMultitouchTest(unittest.TestCase):
         web_restart.Fixture.max_touch_points = 10
         web_restart.Fixture.max_touch_starts = 10
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.tls = control_fixture.enable_tls(cls.server) if WSS else None
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.playwright = sync_playwright().start()
         cls.browser = cls.playwright.chromium.launch(headless=True)
@@ -105,17 +128,21 @@ class WebMultitouchTest(unittest.TestCase):
         cls.playwright.stop()
         cls.server.shutdown()
         cls.server.server_close()
+        if cls.tls:
+            cls.tls.cleanup()
 
     def setUp(self):
         Fixture.reset()
         web_restart.Fixture.instance = "instance-a"
         web_restart.Fixture.max_touch_points = 10
         web_restart.Fixture.max_touch_starts = 10
-        self.page = self.browser.new_page(viewport={"width": 1000, "height": 900}, has_touch=True)
+        self.page = self.browser.new_page(viewport={"width": 1000, "height": 900}, has_touch=True,
+                                          ignore_https_errors=WSS)
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.expose_function("fixtureEmpty", lambda: Fixture.drag_id is None and not Fixture.pointers)
-        self.page.goto(f"http://127.0.0.1:{self.server.server_port}/")
+        self.page.expose_function("fixtureX", lambda: Fixture.pointers[0]["point"]["x"] if Fixture.pointers else None)
+        self.page.goto(f"{'https' if WSS else 'http'}://127.0.0.1:{self.server.server_port}/")
         self.page.wait_for_selector("#screenImage:visible")
         self.page.wait_for_function("document.querySelector('#frameStatus').textContent === '#1'")
         self.rect = self.page.locator("#screenImage").bounding_box()
@@ -187,10 +214,15 @@ class WebMultitouchTest(unittest.TestCase):
             self.touch("touchMove", [1], offset)
         Fixture.gate.set()
         self.holding(1)
+        expected_x = 0.17 + 40 / self.rect["width"]
+        # The fixture's source is 100 px wide. Movement within one source pixel
+        # is intentionally coalesced, even when the browser moves by one pixel.
+        expected_pixel = round(expected_x * 99)
+        self.page.wait_for_function(
+            "async pixel => Math.round((await window.fixtureX()) * 99) === pixel", arg=expected_pixel)
         self.assertLessEqual(len(Fixture.actions), 6, Fixture.actions)
         self.assertIn(2, [len(a["pointers"]) for a in Fixture.actions])
-        expected_x = 0.17 + 40 / self.rect["width"]
-        self.assertAlmostEqual(expected_x, Fixture.pointers[0]["point"]["x"], places=5)
+        self.assertEqual(expected_pixel, round(Fixture.pointers[0]["point"]["x"] * 99))
         self.touch("touchEnd", [])
         self.ended()
 
@@ -306,12 +338,52 @@ class WebMultitouchTest(unittest.TestCase):
         self.holding(1)
         self.touch("touchEnd", [])
         self.ended()
-        self.page.select_option("#swipeMode", "swipe")
+        web_restart.select_setting(self.page, "#swipeMode", "swipe")
         self.page.locator("#screenImage").click()
         self.page.wait_for_timeout(150)
         self.assertTrue(Fixture.actions[-1]["path"].endswith("/tap"))
 
+    def test_wss_moves_send_while_previous_receipts_are_pending(self):
+        if not WSS:
+            self.skipTest("WSS fixture only")
+        self.touch("touchStart", [1])
+        self.holding(1)
+        Fixture.move_delay = 0.08
+        for offset in range(10, 61, 10):
+            self.touch("touchMove", [1], offset)
+            self.page.wait_for_timeout(20)
+        self.touch("touchEnd", [])
+        self.ended()
+        self.assertGreater(Fixture.max_outstanding, 1)
+        self.assertGreater(Fixture.wss_actions, 3)
+        self.assertEqual([], Fixture.http_actions)
+        self.assertTrue(all(a.get("durationMs") == 32 for a in Fixture.actions if a["phase"] == "move"))
+
+    def test_wss_superseded_receipts_and_lost_start_never_replay_press(self):
+        if not WSS:
+            self.skipTest("WSS fixture only")
+        self.touch("touchStart", [1])
+        self.holding(1)
+        Fixture.supersede = True
+        for offset in range(10, 51, 10):
+            self.touch("touchMove", [1], offset)
+            self.page.wait_for_timeout(30)
+        self.touch("touchEnd", [])
+        self.ended()
+        self.assertGreater(Fixture.superseded, 0)
+        self.assertEqual([], Fixture.http_actions)
+        before = len(Fixture.actions)
+        Fixture.drop_reply = True
+        self.touch("touchStart", [2])
+        self.ended()
+        after = Fixture.actions[before:]
+        self.assertEqual(1, sum(a.get("phase") == "start" for a in after))
+        self.assertFalse(any(a.get("phase") == "start" for a in Fixture.http_actions))
+        self.touch("touchEnd", [])
+
 
 if __name__ == "__main__":
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wss", action="store_true", help="Run the same cases through a local TLS control socket")
+    WSS = parser.parse_args().wss
     unittest.main(argv=["web_multitouch.py"], verbosity=2)

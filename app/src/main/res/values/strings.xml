@@ -39,7 +39,7 @@
     <string name="optional_not_authorized">系统屏幕捕获未授权</string>
     <string name="optional_enabled">已开启</string>
     <string name="optional_disabled">未开启</string>
-    <string name="home_footer">仅在收到画面请求时截图</string>
+    <string name="home_footer">截图按需获取；视频仅在观看时编码</string>
     <string name="home_expanded">已展开</string>
     <string name="home_collapsed">已收起</string>
     <string name="tv_app_name">电视远控</string>
@@ -113,12 +113,12 @@
     <string name="setup_service_running">控制服务：运行中，网页接口监听 9080</string>
     <string name="setup_service_pending">控制服务：未启动</string>
     <string name="setup_capture_title">兼容截图</string>
-    <string name="setup_capture_help">旧系统或无障碍截图不可用时，可授权系统屏幕捕获。Android 11+ 通常无需配置；授权结束后会尝试无障碍截图。</string>
+    <string name="setup_capture_help">旧系统、无障碍截图不可用或需要 Web 视频时，请授权系统屏幕捕获。视频还需要 HTTPS 和浏览器解码支持；仅用截图时 Android 11+ 通常无需配置。授权结束后会尝试无障碍截图。</string>
     <string name="setup_capture_pending">屏幕捕获：无障碍按需截图不可用，系统屏幕捕获未授权</string>
     <string name="setup_capture_accessibility">屏幕捕获：无障碍按需截图可用</string>
     <string name="setup_capture_active">屏幕捕获：正在响应画面请求</string>
-    <string name="setup_capture_projection_on_demand">屏幕捕获：系统授权有效，按需采集</string>
-    <string name="setup_capture_paused">屏幕捕获：系统授权有效，按需采集</string>
+    <string name="setup_capture_projection_on_demand">屏幕捕获：系统授权有效，支持按需截图与视频</string>
+    <string name="setup_capture_paused">屏幕捕获：系统授权有效，支持按需截图与视频</string>
     <string name="setup_summary_pending">请开启下方无障碍服务；其他增强设置均为可选。</string>
     <string name="setup_summary_service_stopped">控制服务已停止，重新打开应用可自动启动。</string>
     <string name="setup_summary_battery_pending">控制已运行；请允许后台网络访问，避免休眠后连接受限。</string>

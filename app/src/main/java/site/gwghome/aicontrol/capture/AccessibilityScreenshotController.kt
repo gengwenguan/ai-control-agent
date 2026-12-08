@@ -132,13 +132,14 @@ class AccessibilityScreenshotController(
                 return@post
             }
             runCatching {
+                val sampledAtMonotonicUs = System.nanoTime() / 1_000
                 AccessibilityScreenshotApi30.capture(
                     service = service,
                     jpegQuality = frameStore.captureConfig().jpegQuality,
                     executor = executor,
                 ) { result ->
                     result.fold(
-                        onSuccess = { publish(requestGeneration, it) },
+                        onSuccess = { publish(requestGeneration, it, sampledAtMonotonicUs) },
                         onFailure = {
                             if (allowIntervalRetry &&
                                 it is AccessibilityScreenshotException &&
@@ -169,7 +170,11 @@ class AccessibilityScreenshotController(
         }
     }
 
-    private fun publish(requestGeneration: Long, image: AccessibilityScreenshotImage) {
+    private fun publish(
+        requestGeneration: Long,
+        image: AccessibilityScreenshotImage,
+        sampledAtMonotonicUs: Long,
+    ) {
         if (!isCurrent(requestGeneration)) {
             completeRequest(requestGeneration)
             return
@@ -220,6 +225,7 @@ class AccessibilityScreenshotController(
                 imageHeight = image.imageHeight,
                 jpegQuality = frameStore.captureConfig().jpegQuality,
                 jpeg = image.jpeg,
+                sampledAtMonotonicUs = image.sampledAtMonotonicUs ?: sampledAtMonotonicUs,
             )
         }
         completeRequest(requestGeneration)

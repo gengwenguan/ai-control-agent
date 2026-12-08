@@ -1,0 +1,269 @@
+package site.gwghome.aicontrol.capture
+
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.opengl.EGL14
+import android.opengl.EGLExt
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.view.Surface
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.roundToInt
+
+/** All methods run on the capture thread; a single projection texture serves AVC and AI JPEG. */
+internal class ScreenVideoEncoder(
+    sourceWidth: Int,
+    sourceHeight: Int,
+    handler: Handler,
+    onFrameAvailable: () -> Unit,
+    private val onAccessUnit: (Long, Boolean, String, ByteArray) -> Unit,
+    private val onError: (Exception) -> Unit,
+) : Closeable {
+    private val scale = minOf(1.0, 1280.0 / maxOf(sourceWidth, sourceHeight))
+    val width = ((sourceWidth * scale).roundToInt() / 16 * 16).coerceAtLeast(16)
+    val height = ((sourceHeight * scale).roundToInt() / 16 * 16).coerceAtLeast(16)
+    private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    private var codecStarted = false
+    private var inputSurface: Surface? = null
+    private val egl = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+    private var eglInitialized = false
+    private var closed = false
+    private var eglContext = EGL14.EGL_NO_CONTEXT
+    private var window = EGL14.EGL_NO_SURFACE
+    private var pbuffer = EGL14.EGL_NO_SURFACE
+    private var texture = 0
+    private var program = 0
+    private var surfaceTexture: SurfaceTexture? = null
+    private var projectionSurface: Surface? = null
+    val surface: Surface get() = requireNotNull(projectionSurface)
+    private var hasFrame = false
+    private var parameterSets = byteArrayOf()
+    private var codecName = ""
+    private val transform = FloatArray(16)
+    private val vertices = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+        put(floatArrayOf(-1f, -1f, 0f, 0f, 1f, -1f, 1f, 0f, -1f, 1f, 0f, 1f, 1f, 1f, 1f, 1f))
+    }
+    private val callback = object : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit // Surface input.
+
+        override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (closed) return
+            try {
+                try {
+                    val buffer = codec.getOutputBuffer(index) ?: return
+                    buffer.position(info.offset)
+                    buffer.limit(info.offset + info.size)
+                    if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                        val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                        val data = AvcAccessUnit.annexB(bytes(buffer))
+                        check(codecName.isNotEmpty()) { "Missing AVC output configuration" }
+                        onAccessUnit(info.presentationTimeUs, key, codecName,
+                            if (key) parameterSets + data else data)
+                    }
+                } finally {
+                    codec.releaseOutputBuffer(index, false)
+                }
+            } catch (error: Exception) {
+                onError(error)
+            }
+        }
+
+        override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+            if (closed) return
+            try {
+                parameterSets = (0..1).mapNotNull { format.getByteBuffer("csd-$it") }.fold(byteArrayOf()) { all, buffer ->
+                    all + AvcAccessUnit.annexB(bytes(buffer))
+                }
+                codecName = AvcAccessUnit.codec(parameterSets)
+            } catch (error: Exception) {
+                onError(error)
+            }
+        }
+
+        override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+            if (!closed) onError(error)
+        }
+    }
+
+    init {
+        try {
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, 700_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                // ACodec on older Android requires level whenever profile is specified.
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4)
+                if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            // API 22 uses the Looper on which this encoder was constructed.
+            if (Build.VERSION.SDK_INT >= 23) codec.setCallback(callback, handler)
+            else codec.setCallback(callback)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = codec.createInputSurface()
+            codec.start()
+            codecStarted = true
+            check(EGL14.eglInitialize(egl, IntArray(2), 0, IntArray(2), 1)) { "EGL initialization failed" }
+            eglInitialized = true
+            val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
+            val count = IntArray(1)
+            check(EGL14.eglChooseConfig(egl, intArrayOf(
+                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+                0x3142, 1, EGL14.EGL_NONE,
+            ), 0, configs, 0, 1, count, 0) && count[0] > 0) { "No recordable EGL configuration" }
+            val config = requireNotNull(configs[0])
+            eglContext = EGL14.eglCreateContext(egl, config, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
+            check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context creation failed" }
+            pbuffer = EGL14.eglCreatePbufferSurface(egl, config,
+                intArrayOf(EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height, EGL14.EGL_NONE), 0)
+            window = EGL14.eglCreateWindowSurface(egl, config, inputSurface, intArrayOf(EGL14.EGL_NONE), 0)
+            check(pbuffer != EGL14.EGL_NO_SURFACE && window != EGL14.EGL_NO_SURFACE) { "EGL surface creation failed" }
+            makeCurrent(pbuffer)
+            val textures = IntArray(1)
+            GLES20.glGenTextures(1, textures, 0)
+            texture = textures[0]
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            program = GLES20.glCreateProgram()
+            val vertex = shader(GLES20.GL_VERTEX_SHADER,
+                "attribute vec2 position; attribute vec2 uv; uniform mat4 transform; varying vec2 tex; " +
+                    "void main(){gl_Position=vec4(position,0.,1.);tex=(transform*vec4(uv,0.,1.)).xy;}")
+            val fragment = shader(GLES20.GL_FRAGMENT_SHADER,
+                "#extension GL_OES_EGL_image_external : require\nprecision mediump float; " +
+                    "uniform samplerExternalOES image; varying vec2 tex; void main(){gl_FragColor=texture2D(image,tex);}")
+            GLES20.glAttachShader(program, vertex)
+            GLES20.glAttachShader(program, fragment)
+            GLES20.glLinkProgram(program)
+            val linked = IntArray(1)
+            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0)
+            GLES20.glDeleteShader(vertex)
+            GLES20.glDeleteShader(fragment)
+            check(linked[0] != 0) { "Video shader linking failed" }
+            surfaceTexture = SurfaceTexture(texture).apply {
+                setDefaultBufferSize(sourceWidth, sourceHeight)
+                setOnFrameAvailableListener({ onFrameAvailable() }, handler)
+            }
+            projectionSurface = Surface(surfaceTexture)
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
+    }
+
+    fun acquireFrame() {
+        makeCurrent(pbuffer)
+        surfaceTexture?.updateTexImage()
+        surfaceTexture?.getTransformMatrix(transform)
+        hasFrame = true
+    }
+
+    fun render(timestampNs: Long) {
+        if (!hasFrame) return
+        makeCurrent(window)
+        draw()
+        check(EGLExt.eglPresentationTimeANDROID(egl, window, timestampNs))
+        check(EGL14.eglSwapBuffers(egl, window)) { "Video surface swap failed" }
+    }
+
+    fun snapshot(): Bitmap? {
+        if (!hasFrame) return null
+        makeCurrent(pbuffer)
+        draw()
+        val bytes = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+        GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
+        // OpenGL readback starts at the bottom. Keep the JPEG and encoded picture in the same orientation.
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) for (x in 0 until width) {
+            val offset = ((height - 1 - y) * width + x) * 4
+            pixels[y * width + x] = (255 shl 24) or
+                ((bytes.get(offset).toInt() and 255) shl 16) or
+                ((bytes.get(offset + 1).toInt() and 255) shl 8) or (bytes.get(offset + 2).toInt() and 255)
+        }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    fun requestKeyFrame() {
+        if (codecStarted) codec.setParameters(Bundle().apply {
+            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        })
+    }
+
+    private fun bytes(buffer: ByteBuffer): ByteArray = ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
+
+    private fun makeCurrent(target: android.opengl.EGLSurface) {
+        check(EGL14.eglMakeCurrent(egl, target, target, eglContext)) { "EGL makeCurrent failed" }
+    }
+
+    private fun draw() {
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glUseProgram(program)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "image"), 0)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "transform"), 1, false, transform, 0)
+        val position = GLES20.glGetAttribLocation(program, "position")
+        val uv = GLES20.glGetAttribLocation(program, "uv")
+        vertices.position(0)
+        GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 16, vertices)
+        vertices.position(2)
+        GLES20.glVertexAttribPointer(uv, 2, GLES20.GL_FLOAT, false, 16, vertices)
+        GLES20.glEnableVertexAttribArray(position)
+        GLES20.glEnableVertexAttribArray(uv)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun shader(type: Int, code: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, code)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        check(compiled[0] != 0) { GLES20.glGetShaderInfoLog(shader) }
+        return shader
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        surfaceTexture?.setOnFrameAvailableListener(null)
+        projectionSurface?.release()
+        surfaceTexture?.release()
+        projectionSurface = null
+        surfaceTexture = null
+        if (eglContext != EGL14.EGL_NO_CONTEXT) {
+            if (pbuffer != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglMakeCurrent(egl, pbuffer, pbuffer, eglContext)
+                GLES20.glDeleteProgram(program)
+                GLES20.glDeleteTextures(1, intArrayOf(texture), 0)
+            }
+            EGL14.eglMakeCurrent(egl, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (window != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(egl, window)
+            if (pbuffer != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(egl, pbuffer)
+            EGL14.eglDestroyContext(egl, eglContext)
+        }
+        if (eglInitialized) {
+            EGL14.eglReleaseThread()
+            EGL14.eglTerminate(egl)
+            eglInitialized = false
+        }
+        if (codecStarted) runCatching { codec.stop() }
+        codec.release()
+        inputSurface?.release()
+        codecStarted = false
+    }
+}

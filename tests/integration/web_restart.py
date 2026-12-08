@@ -106,6 +106,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(json.dumps({"jpegQuality": 60, "frameIntervalMs": 200}).encode())
 
 
+def select_setting(page, selector, value):
+    page.locator("#openPanel").click()
+    page.select_option(selector, value)
+    page.locator("#closePanel").click()
+
+
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -134,7 +140,7 @@ def main():
             page.wait_for_selector("#screenImage:visible")
             page.wait_for_timeout(600)
             assert len(Fixture.actions) == 1, Fixture.actions
-            page.select_option("#swipeMode", "swipe")
+            select_setting(page, "#swipeMode", "swipe")
             page.locator("#screenImage").click()
             page.wait_for_timeout(300)
             assert len(Fixture.actions) == 2 and Fixture.actions[-1]["instanceId"] == "instance-b"

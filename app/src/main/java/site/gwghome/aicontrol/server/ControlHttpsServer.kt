@@ -57,7 +57,8 @@ internal class ControlHttpsServer(
                 val temporary = DefaultTempFileManager()
                 try {
                     // Avoid reverse DNS just as on the HTTP control listener.
-                    HTTPSession(temporary, inputStream, acceptSocket.getOutputStream()).execute()
+                    // NanoWSD's Upgrade response blocks here until the WebSocket closes.
+                    delegate.executeConnection(acceptSocket, inputStream, temporary)
                 } catch (_: Exception) {
                     // HTTP errors are rendered by the shared router; TLS/connection failures simply close.
                 } finally {

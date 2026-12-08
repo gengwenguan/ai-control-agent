@@ -18,8 +18,8 @@ android {
         applicationId = "site.gwghome.aicontrol"
         minSdk = 22
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.1.44"
+        versionCode = 59
+        versionName = "0.1.58"
 
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
@@ -52,6 +52,7 @@ tasks.named("preBuild") {
 
 dependencies {
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    implementation("org.nanohttpd:nanohttpd-websocket:2.3.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
 
     testImplementation("junit:junit:4.13.2")

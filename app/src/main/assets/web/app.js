@@ -6,7 +6,15 @@
   const FRAME_INTERVAL_OPTIONS = new Set([200, 300, 500, 800, 1000, 1500, 2000]);
   const DEFAULT_JPEG_QUALITY = 60;
   const SWIPE_MODE_STORAGE_KEY = "phone-control-swipe-mode";
-  const DRAG_DURATION_MS = 120;
+  const SCREEN_MODE_STORAGE_KEY = "phone-control-screen-mode";
+  const DRAG_DURATION_MS = 32;
+  const VIDEO_MAX_DELAY_MS = 250;
+  const VIDEO_STALE_MS = 1000;
+  const VIDEO_FRAME_TIMEOUT_MS = 4000;
+  const VIDEO_RETRY_DELAYS_MS = [500, 1000, 2000];
+  const VIDEO_STABLE_MS = 5000;
+  const METRICS_WINDOW_MS = 3000;
+  const CLOCK_SAMPLE_LIFETIME_MS = 30000;
 
   const elements = {
     connection: document.querySelector("#connection"),
@@ -18,12 +26,21 @@
     frameSizeStatus: document.querySelector("#frameSizeStatus"),
     frameLatencyStatus: document.querySelector("#frameLatencyStatus"),
     frameRateStatus: document.querySelector("#frameRateStatus"),
+    liveLatency: document.querySelector("#liveLatency"),
+    liveFrameRate: document.querySelector("#liveFrameRate"),
+    liveBitrate: document.querySelector("#liveBitrate"),
+    endToEndStatus: document.querySelector("#endToEndStatus"),
+    clockStatus: document.querySelector("#clockStatus"),
+    bitrateStatus: document.querySelector("#bitrateStatus"),
     frameInterval: document.querySelector("#frameInterval"),
     jpegQuality: document.querySelector("#jpegQuality"),
     jpegQualityValue: document.querySelector("#jpegQualityValue"),
     errorMessage: document.querySelector("#errorMessage"),
     screenShell: document.querySelector("#screenShell"),
     screenImage: document.querySelector("#screenImage"),
+    screenVideo: document.querySelector("#screenVideo"),
+    screenMode: document.querySelector("#screenMode"),
+    videoStatus: document.querySelector("#videoStatus"),
     screenEmpty: document.querySelector("#screenEmpty"),
     touchMarker: document.querySelector("#touchMarker"),
     swipeMode: document.querySelector("#swipeMode"),
@@ -37,12 +54,35 @@
     tvNode: document.querySelector("#tvNode"),
     unlockPhone: document.querySelector("#unlockPhone"),
     unlockStatus: document.querySelector("#unlockStatus"),
+    screenStage: document.querySelector("#screenStage"),
+    panel: document.querySelector("#controlPanel"),
+    openPanel: document.querySelector("#openPanel"),
+    closePanel: document.querySelector("#closePanel"),
+    focusMode: document.querySelector("#focusMode"),
+    restoreControls: document.querySelector("#restoreControls"),
+    browserFullscreen: document.querySelector("#browserFullscreen"),
+    modeSummary: document.querySelector("#modeSummary"),
+    screenNotice: document.querySelector("#screenNotice"),
+    modeNotice: document.querySelector("#modeNotice"),
+    serviceStatus: document.querySelector("#serviceStatus"),
+    latencyLabel: document.querySelector("#latencyLabel"),
+    transportStatus: document.querySelector("#transportStatus"),
+    jpegHint: document.querySelector("#jpegHint"),
+    fullscreenHint: document.querySelector("#fullscreenHint"),
+    tvNodes: document.querySelector("#tvNodes"),
   };
 
   const state = {
     instanceId: null,
     generation: 0,
     frame: null,
+    screenMode: "jpeg",
+    preferredScreenMode: loadScreenMode(),
+    autoVideoPending: true,
+    video: null,
+    videoRetryCount: 0,
+    videoRetryTimer: null,
+    videoAvailable: false,
     objectUrl: null,
     pointerStart: null,
     framePollPromise: null,
@@ -56,6 +96,11 @@
     sendingConfig: false,
     frameEtag: null,
     displayedFrameTimes: [],
+    mediaBytes: [],
+    frameLatencies: [],
+    metricsSince: performance.now(),
+    metricsEpoch: 0,
+    clockSamples: [],
     touchMarkerTimer: null,
     errors: {},
     swipeMode: loadSwipeMode(),
@@ -66,6 +111,8 @@
     drag: null,
     isTv: false,
     controlBackend: null,
+    deviceState: null,
+    control: null,
     captureReady: false,
     uiReady: false,
     focusAvailable: false,
@@ -75,6 +122,13 @@
     tvNodes: [],
     unlockAvailable: false,
     unlockBusy: false,
+    unlockNoticeTimer: null,
+    modeNoticeTimer: null,
+    statusConnected: false,
+    controlReady: false,
+    layoutBusy: false,
+    panelTrigger: null,
+    focusMode: false,
   };
 
   function loadSwipeMode() {
@@ -83,6 +137,14 @@
       return stored === "swipe" || stored === "drag" ? stored : "drag";
     } catch {
       return "drag";
+    }
+  }
+
+  function loadScreenMode() {
+    try {
+      return localStorage.getItem(SCREEN_MODE_STORAGE_KEY) === "jpeg" ? "jpeg" : "video";
+    } catch {
+      return "video";
     }
   }
 
@@ -123,7 +185,12 @@
 
   function observeInstance(instanceId) {
     if (!instanceId || state.instanceId === instanceId) return;
+    resetClock();
+    resetLiveMetrics();
     if (state.instanceId) {
+      stopControl(serviceRestartedError());
+      stopVideo();
+      state.videoRetryCount = 0;
       state.generation += 1;
       clearLocalPointer();
       if (state.drag) clearDrag(state.drag);
@@ -132,6 +199,14 @@
       state.ui = null;
       state.tvNodes = [];
       state.captureReady = false;
+      state.controlReady = false;
+      state.deviceState = null;
+      state.screenMode = "jpeg";
+      state.autoVideoPending = true;
+      elements.screenMode.value = "jpeg";
+      elements.frameInterval.disabled = false;
+      elements.jpegQuality.disabled = false;
+      elements.videoStatus.textContent = "截图模式 · 服务已重启";
       state.gestureAvailable = false;
       state.dragAvailable = false;
       state.pendingConfig = null;
@@ -163,8 +238,18 @@
       options = {...options, body: JSON.stringify({...JSON.parse(options.body), instanceId: state.instanceId})};
     }
     try {
+      if (location.protocol === "https:" && !document.hidden && !options.controlHttp &&
+          options.method === "POST" && path.startsWith("/api/v1/actions/")) {
+        if (await ensureControl()) {
+          if (generation !== state.generation) throw serviceRestartedError();
+          return await sendControlAction(path, JSON.parse(options.body), timeoutMs);
+        }
+        // No action has been sent on this attempt; HTTP is safe only at this point.
+        if (generation !== state.generation) throw serviceRestartedError();
+      }
+      const {controlHttp, ...httpOptions} = options;
       const response = await fetch(path, {
-        ...options,
+        ...httpOptions,
         signal: controller.signal,
         cache: "no-store",
       });
@@ -190,6 +275,137 @@
     }
   }
 
+  function stopControl(error = new Error("控制连接已断开，未确认的动作请观察页面后重新操作")) {
+    const control = state.control;
+    if (!control) return;
+    state.control = null;
+    window.clearTimeout(control.openTimer);
+    window.clearInterval(control.heartbeat);
+    cancelClockProbe(control);
+    state.clockSamples = state.clockSamples.filter((sample) => sample.source !== "wss");
+    state.frameLatencies = [];
+    renderLiveMetrics();
+    control.resolveReady(false);
+    for (const pending of control.pending.values()) {
+      window.clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    control.pending.clear();
+    control.socket.close();
+    renderViewerStatus();
+  }
+
+  function ensureControl() {
+    if (location.protocol !== "https:" || !state.instanceId || document.hidden) return Promise.resolve(false);
+    if (state.control) return state.control.readyPromise;
+    const socket = new WebSocket(`wss://${location.host}/api/v1/control`);
+    const control = {socket, ready: false, pending: new Map(), clockPending: null, clockBurst: 0};
+    control.readyPromise = new Promise((resolve) => { control.resolveReady = resolve; });
+    state.control = control;
+    control.openTimer = window.setTimeout(() => {
+      if (state.control === control) stopControl();
+    }, 2000);
+    socket.addEventListener("message", (event) => {
+      if (state.control !== control) return;
+      const receivedAt = performance.now();
+      try {
+        const message = JSON.parse(event.data);
+        observeInstance(message.instanceId);
+        if (state.control !== control) return;
+        if (message.type === "ready" && message.version === 1) {
+          control.ready = true;
+          control.clockSync = message.clockSync === true;
+          control.clockBurst = control.clockSync ? 4 : 0;
+          window.clearTimeout(control.openTimer);
+          control.heartbeat = window.setInterval(() => {
+            if (!probeClock(control) && socket.readyState === WebSocket.OPEN) socket.send("ping");
+          }, 2000);
+          control.resolveReady(true);
+          renderViewerStatus();
+          probeClock(control);
+        } else if (message.type === "clock") {
+          const pending = control.clockPending;
+          if (!pending || message.id !== pending.id) return;
+          window.clearTimeout(pending.timer);
+          control.clockPending = null;
+          calibrateClock(message, pending.startedAt, receivedAt, "wss");
+          if (control.clockBurst > 0) {
+            control.clockTimer = window.setTimeout(() => probeClock(control), 75);
+          }
+        } else if (message.type === "result") {
+          const pending = control.pending.get(message.requestId);
+          if (!pending) return;
+          control.pending.delete(message.requestId);
+          window.clearTimeout(pending.timer);
+          const body = message.body;
+          const blob = new Blob([JSON.stringify(body)], {type: "application/json"});
+          pending.resolve({
+            ok: message.httpStatus >= 200 && message.httpStatus < 300,
+            status: message.httpStatus,
+            transport: "wss",
+            headers: new Headers({"X-Control-Instance-Id": message.instanceId}),
+            json: async () => body,
+            blob: async () => blob,
+          });
+        } else throw new Error("控制连接协议无效");
+      } catch (error) {
+        stopControl(error);
+      }
+    });
+    for (const event of ["close", "error"]) {
+      socket.addEventListener(event, () => { if (state.control === control) stopControl(); });
+    }
+    return control.readyPromise;
+  }
+
+  function cancelClockProbe(control) {
+    window.clearTimeout(control.clockTimer);
+    window.clearTimeout(control.clockPending?.timer);
+    control.clockPending = null;
+    control.clockBurst = 0;
+  }
+
+  function probeClock(control) {
+    if (state.control !== control || !control.ready || !control.clockSync || document.hidden ||
+        control.clockPending || control.pending.size || control.socket.bufferedAmount ||
+        control.socket.readyState !== WebSocket.OPEN) return false;
+    const id = requestId();
+    const pending = {id, startedAt: performance.now()};
+    pending.timer = window.setTimeout(() => cancelClockProbe(control), 2000);
+    control.clockPending = pending;
+    control.clockBurst = Math.max(0, control.clockBurst - 1);
+    try {
+      control.socket.send(`clock:${id}`);
+      return true;
+    } catch (error) {
+      stopControl(error);
+      return false;
+    }
+  }
+
+  function sendControlAction(path, body, timeoutMs) {
+    const control = state.control;
+    if (!control?.ready || control.socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("控制连接已断开，请重新操作"));
+    }
+    return new Promise((resolve, reject) => {
+      if (control.pending.size >= 64) {
+        stopControl(new Error("控制请求积压，拖动已结束，请重新操作"));
+        reject(new Error("控制请求积压，请重新操作"));
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        if (state.control === control) stopControl(new Error("控制回执超时，拖动正在清理，请观察页面确认结果"));
+      }, timeoutMs);
+      control.pending.set(body.requestId, {resolve, reject, timer});
+      try {
+        control.socket.send(JSON.stringify({path, body}));
+      } catch (error) {
+        stopControl(error);
+      }
+    });
+  }
+
   async function readProblem(response) {
     try {
       const problem = await response.json();
@@ -203,6 +419,131 @@
     state.errors[source] = message;
     elements.errorMessage.textContent =
       state.errors.action || state.errors.config || state.errors.ui || state.errors.frame || state.errors.status || "";
+    renderViewerStatus();
+  }
+
+  function videoPictureStale() {
+    return state.screenMode === "video" && Boolean(state.video) &&
+      performance.now() - state.video.lastFrame > VIDEO_STALE_MS;
+  }
+
+  function frameBlocked() {
+    return !state.statusConnected || !state.controlReady || !state.captureReady ||
+      !state.frame || Boolean(state.errors.frame) || videoPictureStale() || screenNeedsUnlock();
+  }
+
+  function screenNeedsUnlock() {
+    return !state.isTv && (state.deviceState?.interactive === false ||
+      state.deviceState?.keyguardLocked === true);
+  }
+
+  function screenWakeAvailable() {
+    return screenNeedsUnlock() && state.statusConnected && state.controlReady &&
+      state.unlockAvailable && !state.drag && !state.pointerStart;
+  }
+
+  function renderViewerStatus() {
+    const blocked = frameBlocked();
+    const wakeAvailable = screenWakeAvailable();
+    elements.screenShell.dataset.blocked = String(blocked);
+    elements.screenShell.dataset.wake = String(wakeAvailable);
+    elements.screenShell.setAttribute("aria-label", wakeAvailable ? "点按画面唤醒手机" : "远控画面操作区");
+    const notice = !state.statusConnected ? "连接异常，画面已停留；请检查被控设备服务"
+      : !state.controlReady ? "控制授权未连接，请在被控设备开启"
+        : screenNeedsUnlock() ? (state.unlockBusy ? "正在唤醒手机…"
+          : wakeAvailable ? (state.deviceState.keyguardSecure
+            ? "点按画面唤醒；安全锁屏需在手机上解锁"
+            : "点按画面，唤醒并进入主屏")
+            : "手机已息屏或锁屏，当前无法一键唤醒")
+        : !state.captureReady ? "画面采集不可用，请检查被控设备授权"
+          : state.errors.frame ? "画面更新失败，已暂停画面操作"
+            : state.screenMode === "video" && blocked
+              ? (state.videoRetryCount || videoPictureStale()
+                ? "视频画面恢复中，已暂停画面操作" : "等待视频首帧，暂不可操作")
+            : "";
+    elements.screenNotice.textContent = notice;
+    elements.screenNotice.hidden = !notice;
+    const ready = state.statusConnected && state.controlReady &&
+      (state.isTv ? state.focusAvailable : !blocked || wakeAvailable);
+    elements.connection.dataset.ready = String(ready);
+    elements.connectionText.textContent = !state.statusConnected ? "连接中断"
+      : state.unlockBusy ? "正在唤醒" : wakeAvailable ? "可唤醒"
+        : ready ? "可控制" : !state.controlReady ? "等待控制授权" : "等待画面";
+    elements.serviceStatus.textContent = state.statusConnected ? "已连接" : "未连接";
+    elements.modeSummary.textContent = state.screenMode === "video" ? "视频" : "截图";
+    elements.latencyLabel.textContent = state.screenMode === "video" ? "收帧到绘制" : "请求到画面更新";
+    elements.jpegHint.textContent = state.screenMode === "video"
+      ? "视频模式下，截图间隔与 JPEG 质量不作用于视频。" : "截图间隔与 JPEG 质量仅作用于截图模式。";
+    elements.transportStatus.textContent = state.control?.ready
+      ? "控制：WSS 已连接；画面：" + (state.screenMode === "video" ? "WSS 视频" : "HTTP 截图")
+      : "控制：HTTP（WSS 未建立）；画面：" + (state.screenMode === "video" ? "WSS 视频" : "HTTP 截图");
+    document.querySelectorAll("[data-global-action]").forEach((button) => {
+      button.disabled = !state.controlReady || !state.statusConnected ||
+        Boolean(state.drag) || state.unlockBusy || state.layoutBusy;
+    });
+    for (const button of [elements.openPanel, elements.connection, elements.focusMode,
+      elements.restoreControls, elements.browserFullscreen, document.querySelector("#openTvNodes")]) {
+      button.disabled = state.layoutBusy || state.unlockBusy;
+    }
+  }
+
+  function fitScreen() {
+    const bounds = elements.screenStage.getBoundingClientRect();
+    const source = state.frame?.source;
+    const ratio = source?.width > 0 && source?.height > 0 ? source.width / source.height : state.isTv ? 16 / 9 : 9 / 20;
+    const width = Math.min(bounds.width, bounds.height * ratio);
+    elements.screenShell.style.width = `${width}px`;
+    elements.screenShell.style.height = `${width / ratio}px`;
+  }
+
+  // No network wait without held touches: browser fullscreen keeps user activation.
+  async function changeLayout(action) {
+    if (state.layoutBusy || state.unlockBusy) return false;
+    state.layoutBusy = true;
+    renderViewerStatus();
+    clearLocalPointer();
+    try {
+      if (state.drag) {
+        const drag = state.drag;
+        const released = new Promise((resolve) => { drag.releaseWaiter = resolve; });
+        requestDragEnd(true);
+        if (!await released) return false;
+      }
+      action();
+      fitScreen();
+      return true;
+    } finally {
+      state.layoutBusy = false;
+      renderViewerStatus();
+    }
+  }
+
+  function selectPanelTab(name, focus = true) {
+    document.querySelectorAll("[data-panel-tab]").forEach((tab) => {
+      const selected = tab.dataset.panelTab === name;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      document.querySelector(`#${tab.getAttribute("aria-controls")}`).hidden = !selected;
+      if (selected && focus) tab.focus();
+    });
+  }
+
+  function openPanel(name, trigger) {
+    void changeLayout(() => {
+      state.panelTrigger = trigger;
+      elements.panel.showModal();
+      selectPanelTab(name);
+    });
+  }
+
+  function setFocusMode(enabled) {
+    state.focusMode = enabled;
+    document.body.classList.toggle("focus-mode", enabled);
+    elements.restoreControls.hidden = !enabled;
+    if (!enabled && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+    (enabled ? elements.restoreControls : elements.focusMode).focus();
   }
 
   function formatBytes(bytes) {
@@ -244,12 +585,16 @@
     }
     state.pollingStatus = true;
     try {
+      const startedAt = performance.now();
       const response = await apiFetch("/api/v1/status");
+      const receivedAt = performance.now();
       if (!response.ok) {
         throw new Error(await readProblem(response));
       }
       const status = await response.json();
       observeInstance(status.instanceId);
+      if (!document.hidden) calibrateClock(status.clock, startedAt, receivedAt);
+      void ensureControl();
       const shellFrameFresh = status.controlBackend !== "adb_shell" ||
         status.capture?.mode === "on_demand" ||
         status.capture?.frameAgeMs === undefined ||
@@ -257,9 +602,13 @@
           Math.max(10000, 5 * (status.capture.effectiveFrameIntervalMs || status.capture.config?.frameIntervalMs || 200)));
       const captureReady = Boolean(status.capture && status.capture.available && shellFrameFresh);
       const controlReady = Boolean(status.controlConnected ?? status.accessibilityConnected);
+      state.statusConnected = true;
+      state.controlReady = controlReady;
       state.captureReady = captureReady;
       state.isTv = status.deviceType === "tv";
       state.controlBackend = status.controlBackend;
+      state.deviceState = status.deviceState ?? null;
+      if (screenNeedsUnlock()) clearLocalPointer();
       state.uiReady = Boolean(status.uiAvailable);
       state.focusAvailable = Boolean(status.capabilities?.focusNavigation);
       state.gestureAvailable = Boolean(status.capabilities?.coordinateGestures);
@@ -267,19 +616,33 @@
       state.maxTouchPoints = Math.max(1, status.capabilities?.maxTouchPoints || 1);
       state.maxTouchStarts = status.capabilities?.maxTouchStarts ?? null;
       state.unlockAvailable = !state.isTv && Boolean(status.capabilities?.unlockToHome);
+      state.videoAvailable = !state.isTv && Boolean(status.video?.available) &&
+        window.isSecureContext && location.protocol === "https:" && typeof VideoDecoder === "function";
+      elements.screenMode.querySelector('[value="video"]').disabled = !state.videoAvailable;
+      if (state.autoVideoPending && state.preferredScreenMode === "video" && state.videoAvailable &&
+          !state.drag && !state.pointerStart && !state.layoutBusy && !state.unlockBusy) setScreenMode("video");
+      if (state.screenMode === "jpeg" && !elements.modeNotice.textContent) {
+        elements.videoStatus.textContent = state.videoAvailable ? "视频已可用；可与截图对照操作。"
+          : state.isTv ? "电视继续使用按需截图。"
+            : location.protocol !== "https:" ? "视频需要通过已生效的 HTTPS 地址打开。"
+              : typeof VideoDecoder !== "function" ? "当前浏览器不支持视频解码，请使用截图。"
+                : "视频需要在被控手机确认录屏授权；可继续使用已授权的截图路径。";
+      }
+      if (state.screenMode === "video" && !status.video?.available) videoFallback("手机录屏授权已停止");
       if (!state.dragAvailable && state.gestureAvailable && !state.drag) state.swipeMode = "swipe";
       renderDeviceMode();
       renderDragControls();
       const drag = state.drag;
       if (drag && !controlReady) {
         clearDrag(drag, "控制服务已断开，拖动已结束");
-      } else if (drag && (!captureReady || status.capture.screenEpoch !== drag.screenEpoch)) {
+      } else if (drag && (!captureReady || screenNeedsUnlock() || status.capture.screenEpoch !== drag.screenEpoch)) {
         requestDragEnd(true);
-      } else if (drag && drag.started && !drag.busy) {
+      } else if (drag && drag.started && !drag.busy && !drag.inFlight) {
         await observeDrag(drag);
       }
       elements.captureStatus.textContent = captureReady
-        ? (status.capture?.mode === "on_demand" ? "按需采集" : "运行中")
+        ? (state.screenMode === "video" && status.video?.active ? "视频采集"
+          : status.capture?.mode === "on_demand" ? "按需采集" : "运行中")
         : status.capture?.active ? "停止更新" : "未运行";
       elements.accessibilityStatus.textContent = status.controlBackend === "adb_shell"
         ? (controlReady ? "Shell 运行中" : "Shell 未连接")
@@ -293,13 +656,17 @@
       if (status.capture && status.capture.config && !state.updatingConfig) {
         syncCaptureConfig(status.capture.config, syncInterval);
       }
-      const ready = state.isTv ? state.focusAvailable && controlReady : captureReady && controlReady;
-      elements.connection.dataset.ready = String(ready);
-      elements.connectionText.textContent = ready ? "可控制" : "等待设备授权";
       if (state.isTv) await pollTvUi();
       setError("", "status");
     } catch (error) {
       if (error.code === "service_restarted") return;
+      state.statusConnected = false;
+      resetClock();
+      resetLiveMetrics();
+      state.controlReady = false;
+      state.deviceState = null;
+      requestDragEnd(true);
+      clearLocalPointer();
       elements.connection.dataset.ready = "false";
       elements.connectionText.textContent = "连接异常";
       state.focusAvailable = false;
@@ -315,37 +682,138 @@
     }
   }
 
-  function updateFrameRate(now) {
-    state.displayedFrameTimes = state.displayedFrameTimes.filter((time) => now - time < 3000);
+  function monotonicMs(value) {
+    if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
+    const time = Number(value);
+    return Number.isSafeInteger(time) ? time / 1000 : null;
+  }
+
+  function resetClock() {
+    state.clockSamples = [];
+    state.frameLatencies = [];
+    renderLiveMetrics();
+  }
+
+  function calibrateClock(clock, startedAt, receivedAt, source = "http") {
+    const receiveTime = monotonicMs(clock?.receiveTimeUs);
+    const sendTime = monotonicMs(clock?.sendTimeUs);
+    if (receiveTime === null || sendTime === null || sendTime < receiveTime) {
+      state.clockSamples = state.clockSamples.filter((sample) => sample.source !== source);
+      if (!bestClock(receivedAt)) state.frameLatencies = [];
+      return;
+    }
+    const roundTrip = receivedAt - startedAt - (sendTime - receiveTime);
+    if (roundTrip < 0) return;
+    const previous = bestClock(receivedAt);
+    const sample = {
+      at: receivedAt,
+      source,
+      offset: (startedAt + receivedAt - receiveTime - sendTime) / 2,
+      uncertainty: roundTrip / 2,
+    };
+    // Non-overlapping bounds indicate a changed clock, e.g. after device sleep.
+    // Allow 1 ms for timestamp quantization.
+    if (previous && Math.abs(previous.offset - sample.offset) >
+        previous.uncertainty + sample.uncertainty + 1) resetClock();
+    if (previous && previous.source !== source && source === "wss") state.frameLatencies = [];
+    state.clockSamples.push(sample);
+    for (const kind of ["wss", "http"]) {
+      const samples = state.clockSamples.filter((item) => item.source === kind).slice(-16);
+      state.clockSamples = state.clockSamples.filter((item) => item.source !== kind).concat(samples);
+    }
+  }
+
+  function bestClock(now) {
+    state.clockSamples = state.clockSamples.filter((sample) =>
+      now - sample.at < CLOCK_SAMPLE_LIFETIME_MS);
+    const wss = state.clockSamples.filter((sample) => sample.source === "wss");
+    return (wss.length ? wss : state.clockSamples).reduce((best, sample) =>
+      !best || sample.uncertainty < best.uncertainty ? sample : best, null);
+  }
+
+  function resetLiveMetrics() {
+    state.metricsEpoch += 1;
+    state.metricsSince = performance.now();
+    state.displayedFrameTimes = [];
+    state.frameLatencies = [];
+    state.mediaBytes = [];
+    elements.frameLatencyStatus.textContent = "—";
+    renderLiveMetrics();
+  }
+
+  function recordMediaBytes(bytes, now = performance.now()) {
+    state.mediaBytes.push({at: now, bytes});
+    state.mediaBytes = state.mediaBytes.filter((sample) => now - sample.at < METRICS_WINDOW_MS);
+  }
+
+  function recordDisplayedFrame(now, sampledAt) {
+    state.displayedFrameTimes.push(now);
+    state.displayedFrameTimes = state.displayedFrameTimes.filter((time) => now - time < METRICS_WINDOW_MS);
+    const clock = bestClock(now);
+    const sampledTime = monotonicMs(sampledAt);
+    if (!clock || sampledTime === null) state.frameLatencies = [];
+    if (clock && sampledTime !== null) {
+      const latency = now - sampledTime - clock.offset;
+      // Asymmetric transport can put an estimate just below zero. Values outside
+      // the measured clock error cannot describe this displayed frame.
+      if (latency >= -clock.uncertainty) {
+        state.frameLatencies.push({at: now, latency: Math.max(0, latency)});
+      }
+    }
+    state.frameLatencies = state.frameLatencies.filter((sample) => now - sample.at < METRICS_WINDOW_MS);
+  }
+
+  function renderLiveMetrics(now = performance.now()) {
+    state.displayedFrameTimes = state.displayedFrameTimes.filter((time) => now - time < METRICS_WINDOW_MS);
+    state.frameLatencies = state.frameLatencies.filter((sample) => now - sample.at < METRICS_WINDOW_MS);
+    state.mediaBytes = state.mediaBytes.filter((sample) => now - sample.at < METRICS_WINDOW_MS);
     const times = state.displayedFrameTimes;
-    const fps = times.length > 1
+    const fps = times.length > 1 && now > times[0]
       ? (times.length - 1) * 1000 / (now - times[0])
       : 0;
-    elements.frameRateStatus.textContent = `${fps.toFixed(1)} FPS`;
+    const bitrate = state.mediaBytes.reduce((total, sample) => total + sample.bytes, 0) * 8 /
+      Math.max(1, Math.min(METRICS_WINDOW_MS, now - state.metricsSince));
+    const bitrateText = bitrate >= 1000 ? `${(bitrate / 1000).toFixed(2)} Mbps`
+      : `${Math.round(bitrate)} kbps`;
+    const clock = bestClock(now);
+    const latencies = state.frameLatencies.map((sample) => sample.latency).sort((a, b) => a - b);
+    const middle = Math.floor(latencies.length / 2);
+    const median = latencies.length % 2 ? latencies[middle] : (latencies[middle - 1] + latencies[middle]) / 2;
+    const latencyText = clock && latencies.length ? `≈${Math.round(median)} ms` : "—";
+    elements.liveLatency.textContent = elements.endToEndStatus.textContent = latencyText;
+    elements.liveFrameRate.textContent = elements.frameRateStatus.textContent = `${fps.toFixed(1)} FPS`;
+    elements.liveBitrate.textContent = elements.bitrateStatus.textContent = bitrateText;
+    elements.clockStatus.textContent = clock
+      ? `${clock.source.toUpperCase()} · 约 ±${Math.ceil(clock.uncertainty)} ms` : "等待校准";
+    if (!times.length) elements.frameLatencyStatus.textContent = "—";
   }
 
   async function fetchFrame() {
-    if (document.hidden || state.pointerStart?.mode === "swipe") {
+    if (state.screenMode !== "jpeg" || document.hidden || state.pointerStart?.mode === "swipe") {
       return;
     }
     if (state.isTv && !state.captureReady) return;
     const startedAt = performance.now();
+    const metricsEpoch = state.metricsEpoch;
     let nextObjectUrl = null;
     try {
       const response = await apiFetch("/api/v1/screen/latest.jpg", {
         headers: state.frameEtag ? {"If-None-Match": state.frameEtag} : {},
       });
       if (response.status === 304) {
-        updateFrameRate(performance.now());
         setError();
         return;
       }
       if (response.status === 503) {
+        requestDragEnd(true);
+        clearLocalPointer();
         state.frame = null;
         state.frameEtag = null;
+        resetLiveMetrics();
         elements.screenImage.hidden = true;
         elements.screenEmpty.hidden = false;
         elements.frameRateStatus.textContent = "0.0 FPS";
+        renderViewerStatus();
         return;
       }
       if (!response.ok) {
@@ -354,17 +822,19 @@
       const frame = JSON.parse(response.headers.get("X-Frame-Metadata"));
       const generation = state.generation;
       const blob = await response.blob();
+      if (metricsEpoch === state.metricsEpoch) recordMediaBytes(blob.size);
       nextObjectUrl = URL.createObjectURL(blob);
       const decodedImage = new Image();
       decodedImage.src = nextObjectUrl;
       await decodedImage.decode();
       if (generation !== state.generation) return;
-      if (document.hidden || state.pointerStart?.mode === "swipe") {
+      if (state.screenMode !== "jpeg" || document.hidden || state.pointerStart?.mode === "swipe") {
         return;
       }
       const previousObjectUrl = state.objectUrl;
 
       state.frame = frame;
+      if (state.pointerStart && state.pointerStart.frameReference.screenEpoch !== frame.screenEpoch) clearLocalPointer();
       if (state.drag && state.drag.screenEpoch !== frame.screenEpoch) {
         requestDragEnd(true);
       }
@@ -376,18 +846,26 @@
       elements.screenEmpty.hidden = true;
       elements.screenShell.style.aspectRatio =
         `${frame.source.width} / ${frame.source.height}`;
+      fitScreen();
       elements.frameStatus.textContent = `#${frame.frameId}`;
       elements.frameSizeStatus.textContent = formatBytes(frame.image.bytes);
-      const now = performance.now();
-      elements.frameLatencyStatus.textContent = `${Math.round(now - startedAt)} ms`;
-      state.displayedFrameTimes.push(now);
-      updateFrameRate(now);
+      const displayedUrl = state.objectUrl;
+      requestAnimationFrame(() => {
+        if (generation !== state.generation || state.screenMode !== "jpeg" || document.hidden ||
+            metricsEpoch !== state.metricsEpoch || displayedUrl !== state.objectUrl) return;
+        const now = performance.now();
+        elements.frameLatencyStatus.textContent = `${Math.round(now - startedAt)} ms`;
+        recordDisplayedFrame(now, frame.sampledAtMonotonicUs);
+      });
       if (previousObjectUrl) {
         URL.revokeObjectURL(previousObjectUrl);
       }
       setError();
     } catch (error) {
       if (error.code === "service_restarted") return;
+      resetLiveMetrics();
+      requestDragEnd(true);
+      clearLocalPointer();
       setError(error.message);
     } finally {
       if (nextObjectUrl) {
@@ -414,7 +892,7 @@
 
   function scheduleNextFramePoll(delayMs = state.frameIntervalMs) {
     stopFrameTimer();
-    if (document.hidden) {
+    if (document.hidden || state.screenMode !== "jpeg") {
       return;
     }
     state.frameTimer = window.setTimeout(async () => {
@@ -428,10 +906,11 @@
   }
 
   function imageContentRect() {
-    if (!state.frame || elements.screenImage.hidden) {
+    const image = state.screenMode === "video" ? elements.screenVideo : elements.screenImage;
+    if (!state.frame || image.hidden) {
       return null;
     }
-    const bounds = elements.screenImage.getBoundingClientRect();
+    const bounds = image.getBoundingClientRect();
     const imageRatio = state.frame.image.width / state.frame.image.height;
     const boundsRatio = bounds.width / bounds.height;
     let width;
@@ -498,18 +977,20 @@
 
   function renderDragControls() {
     const drag = state.drag;
+    document.body.dataset.dragActive = String(Boolean(drag));
     const continuous = state.swipeMode === "drag";
     elements.swipeMode.value = state.swipeMode;
     elements.swipeMode.disabled = Boolean(drag) || !state.gestureAvailable;
     elements.swipeMode.querySelector('[value="drag"]').disabled = !state.dragAvailable;
-    elements.releaseDrag.hidden = !continuous;
+    elements.releaseDrag.hidden = !drag;
     elements.releaseDrag.disabled = !drag || (drag.wantEnd && !drag.releaseFailed);
-    elements.dragStatus.hidden = !continuous;
+    elements.dragStatus.hidden = !drag;
+    elements.dragStatus.dataset.error = String(Boolean(drag?.releaseFailed));
     elements.dragStatus.textContent = !drag ? "未开始"
       : drag.releaseFailed ? "松开未确认"
         : drag.wantEnd ? "正在松开"
           : !drag.started ? "正在按下"
-            : drag.busy ? "移动中" : "按住中";
+            : drag.busy || drag.inFlight ? "移动中" : "按住中";
     elements.swipeHelp.textContent = !state.gestureAvailable
       ? "当前设备无法使用触摸手势，请检查设备能力与授权；电视请使用控件和方向导航。"
       : !continuous
@@ -517,17 +998,19 @@
       : !state.dragAvailable
         ? "持续拖动不可用，请检查无障碍权限或更新手机远控。"
         : `按住鼠标或手指移动，触屏最多支持 ${state.maxTouchPoints} 指同时操作；抬起一指不影响其余手指。${state.maxTouchStarts === null ? "" : `一次连续操作最多累计按下 ${state.maxTouchStarts} 次，全部松开后重置。`}按 Esc 或“松开”结束全部触点，30 秒未操作会自动松开。`;
-    document.querySelectorAll("[data-global-action]").forEach((button) => {
-      button.disabled = Boolean(drag) || state.unlockBusy;
-    });
+    if (drag?.releaseFailed && drag.releaseWaiter) {
+      drag.releaseWaiter(false);
+      drag.releaseWaiter = null;
+    }
     renderUnlockControls();
+    renderViewerStatus();
   }
 
   function renderUnlockControls() {
     elements.unlockPhone.hidden = state.isTv;
     elements.unlockStatus.hidden = state.isTv;
-    elements.unlockPhone.disabled = !state.unlockAvailable || state.unlockBusy || Boolean(state.drag);
-    elements.unlockPhone.textContent = state.unlockBusy ? "正在唤醒…" : "一键唤醒";
+    elements.unlockPhone.disabled = !state.controlReady || !state.unlockAvailable || state.unlockBusy || Boolean(state.drag);
+    elements.unlockPhone.textContent = state.unlockBusy ? "正在唤醒…" : "唤醒并回到主屏幕";
     elements.unlockPhone.setAttribute("aria-busy", String(state.unlockBusy));
     elements.unlockPhone.title = state.unlockAvailable
       ? "唤醒、解锁并回到主屏幕"
@@ -536,6 +1019,7 @@
 
   async function unlockPhone() {
     if (!state.unlockAvailable || state.unlockBusy || state.drag || state.pointerStart) return;
+    window.clearTimeout(state.unlockNoticeTimer);
     state.unlockBusy = true;
     elements.unlockStatus.textContent = "正在唤醒、解锁并进入主屏幕…";
     elements.unlockStatus.dataset.error = "false";
@@ -550,7 +1034,11 @@
       if (!response.ok) throw new Error(await readProblem(response));
       const result = await response.json();
       if (result.status !== "completed") throw new Error(result.detail || "尚未确认进入主屏幕");
+      state.deviceState = result.deviceState ?? state.deviceState;
       elements.unlockStatus.textContent = "已唤醒并进入主屏幕";
+      state.unlockNoticeTimer = window.setTimeout(() => {
+        elements.unlockStatus.textContent = "";
+      }, 2500);
     } catch (error) {
       elements.unlockStatus.textContent = error.message;
       elements.unlockStatus.dataset.error = "true";
@@ -571,6 +1059,7 @@
     document.querySelector(".gesture-controls").hidden = state.isTv && !state.gestureAvailable;
     elements.swipeHelp.hidden = state.isTv && !state.gestureAvailable;
     elements.tvControls.hidden = !state.isTv;
+    elements.tvNodes.hidden = !state.isTv;
     elements.screenImage.alt = state.isTv ? "电视屏幕画面" : "手机屏幕画面";
     if (state.isTv && !state.captureReady) {
       state.frame = null;
@@ -584,6 +1073,7 @@
       elements.screenEmpty.textContent = "等待屏幕画面";
     }
     renderTvActions();
+    fitScreen();
   }
 
   function nodeLabel(node) {
@@ -601,15 +1091,17 @@
 
   function renderTvActions() {
     document.querySelectorAll("[data-focus-direction]").forEach((button) => {
-      button.disabled = !state.focusAvailable || state.tvActionBusy;
+      button.disabled = !state.statusConnected || !state.controlReady ||
+        !state.focusAvailable || state.tvActionBusy;
     });
     const node = selectedTvNode();
-    elements.tvNode.disabled = !state.uiReady || state.tvActionBusy;
+    elements.tvNode.disabled = !state.statusConnected || !state.controlReady || !state.uiReady || state.tvActionBusy;
     document.querySelectorAll("[data-node-action]").forEach((button) => {
       const operation = button.dataset.nodeAction;
       const supported = operation === "FOCUS" ? node?.focusable
         : operation === "CLICK" ? node?.clickable : node?.scrollable;
-      button.disabled = !state.uiReady || state.tvActionBusy || !node?.enabled || !supported;
+      button.disabled = !state.statusConnected || !state.controlReady ||
+        !state.uiReady || state.tvActionBusy || !node?.enabled || !supported;
     });
   }
 
@@ -672,7 +1164,8 @@
   }
 
   async function tvAction(path, body) {
-    if (state.tvActionBusy || !state.uiReady) return;
+    if (state.tvActionBusy || !state.statusConnected || !state.controlReady ||
+        (path === "/api/v1/actions/focus" ? !state.focusAvailable : !state.uiReady)) return;
     state.tvActionBusy = true;
     renderTvActions();
     try {
@@ -698,12 +1191,15 @@
     }
   }
 
-  function clearDrag(drag, notice = "") {
+  function clearDrag(drag, notice = "", released = false) {
     if (state.drag !== drag) {
       return;
     }
     clearLocalPointer();
+    window.cancelAnimationFrame(drag.moveRaf);
     state.drag = null;
+    drag.releaseWaiter?.(released);
+    drag.releaseWaiter = null;
     elements.touchMarker.dataset.visible = "false";
     renderDragControls();
     if (notice) setError(notice, "action");
@@ -729,10 +1225,15 @@
     // Coalesce movement, but never discard a press/release between responses.
     if (last && !last.boundary && !boundary) last.pointers = pointers;
     else drag.pending.push({pointers, boundary});
-    void pumpDrag(drag);
+    if (drag.live && !boundary) {
+      if (!drag.moveRaf) drag.moveRaf = window.requestAnimationFrame(() => {
+        drag.moveRaf = null;
+        void pumpDrag(drag);
+      });
+    } else void pumpDrag(drag);
   }
 
-  async function postDrag(drag, phase, pointers = null) {
+  async function postDrag(drag, phase, pointers = null, boundary = false) {
     if (drag.instanceId !== state.instanceId) throw serviceRestartedError();
     const body = {
       requestId: requestId(),
@@ -744,16 +1245,17 @@
       if (!frame || frame.screenEpoch !== drag.screenEpoch) {
         throw new Error("屏幕已变化，请结束拖动后重新操作");
       }
-      Object.assign(body, {frameId: frame.frameId, space: "normalized"});
+      Object.assign(body, frameReference(frame), {space: "normalized"});
       if (drag.multiTouch) body.pointers = pointers;
       else body.point = pointers[0].point;
-      if (phase === "move") body.durationMs = DRAG_DURATION_MS;
+      if (phase === "move") Object.assign(body, {durationMs: DRAG_DURATION_MS, boundary});
     }
     const response = await apiFetch("/api/v1/actions/drag", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(body),
       keepalive: phase === "end",
+      controlHttp: phase === "end" && (drag.exitRelease || !state.control?.ready),
     });
     const result = await response.json();
     if (!response.ok) {
@@ -762,7 +1264,9 @@
       error.drag = result.drag;
       throw error;
     }
+    if (phase === "start") drag.live = response.transport === "wss";
     scheduleNextFramePoll(0);
+    if (result.status === "superseded") return null;
     if (!pointers) return [];
     return drag.multiTouch ? result.drag.pointers : [{id: pointers[0].id, point: result.drag.point}];
   }
@@ -773,11 +1277,11 @@
     } catch (error) {
       if (error.code !== "drag_not_active") throw error;
     }
-    clearDrag(drag);
+    clearDrag(drag, "", true);
   }
 
   async function pumpDrag(drag) {
-    if (state.drag !== drag || drag.busy || drag.releaseFailed || drag.exitRelease) {
+    if (state.drag !== drag || drag.busy || drag.recovering || drag.releaseFailed || drag.exitRelease) {
       return;
     }
     drag.busy = true;
@@ -785,12 +1289,29 @@
     try {
       if (!drag.started) {
         drag.pointers = await postDrag(drag, "start", drag.startPointers);
+        drag.lastSentPointers = drag.pointers;
         drag.started = true;
       } else {
         const next = drag.skipPendingMove ? null : drag.pending.shift();
         if (next) {
-          if (!sameDragPointers(drag, drag.pointers, next.pointers)) {
-            drag.pointers = await postDrag(drag, "move", next.pointers);
+          if (!sameDragPointers(drag, drag.lastSentPointers || drag.pointers, next.pointers)) {
+            drag.lastSentPointers = next.pointers;
+            const sequence = ++drag.sequence;
+            if (drag.live && !next.boundary) {
+              drag.inFlight++;
+              void postDrag(drag, "move", next.pointers).then((pointers) => {
+                if (state.drag === drag && pointers && sequence >= drag.ackSequence) {
+                  drag.ackSequence = sequence;
+                  drag.pointers = pointers;
+                }
+              }).catch((error) => handleDragFailure(drag, error)).finally(() => {
+                drag.inFlight--;
+                if (state.drag === drag) renderDragControls();
+              });
+            } else {
+              const pointers = await postDrag(drag, "move", next.pointers, next.boundary);
+              if (pointers) { drag.pointers = pointers; drag.ackSequence = sequence; }
+            }
           }
         } else if (drag.wantEnd) {
           await endRemoteDrag(drag);
@@ -798,9 +1319,29 @@
       }
       if (state.drag === drag) setError("", "action");
     } catch (error) {
-      if (state.drag !== drag || error.code === "service_restarted") return;
+      await handleDragFailure(drag, error);
+    } finally {
+      drag.busy = false;
+      if (state.drag === drag) {
+        renderDragControls();
+        if (!drag.releaseFailed && !drag.exitRelease &&
+            (drag.wantEnd || drag.pending.length)) {
+          void pumpDrag(drag);
+        }
+      } else if (drag.exitRelease && drag.instanceId === state.instanceId) {
+        // A start response may arrive after the page-exit release request.
+        void endRemoteDrag(drag).catch(() => {});
+      }
+    }
+  }
+
+  async function handleDragFailure(drag, error) {
+    if (state.drag !== drag || drag.recovering || error.code === "service_restarted") return;
+    drag.recovering = true;
+    try {
       if (error.code === "touch_limit_reached" && error.drag?.pointers) {
         drag.pointers = error.drag.pointers;
+        drag.lastSentPointers = drag.pointers;
         if (state.maxTouchStarts !== null) {
           drag.touchStarts = state.maxTouchStarts - error.drag.remainingTouchStarts;
         }
@@ -829,17 +1370,13 @@
         setError(`${error.message}；松开未确认，可重试“松开”，手机空闲 30 秒会自动松开`, "action");
       }
     } finally {
-      drag.busy = false;
+      drag.recovering = false;
       if (state.drag === drag) {
         renderDragControls();
         if (!drag.releaseFailed && !drag.exitRelease &&
             (drag.wantEnd || drag.pending.length)) {
           void pumpDrag(drag);
         }
-      } else if (drag.exitRelease && drag.instanceId === state.instanceId) {
-        // A start response may arrive after the page-exit release request.
-        // Release again after that late start, without ever starting a new session.
-        void endRemoteDrag(drag).catch(() => {});
       }
     }
   }
@@ -862,7 +1399,7 @@
       const status = await response.json();
       if (state.drag !== drag || drag.busy) return;
       if (!status.active || status.drag?.dragId !== drag.id) {
-        clearDrag(drag, drag.wantEnd ? "" : "拖动已结束，空闲 30 秒或屏幕变化会自动松开");
+        clearDrag(drag, drag.wantEnd ? "" : "拖动已结束，空闲 30 秒或屏幕变化会自动松开", true);
       }
     } catch (error) {
       setError(error.message, "status");
@@ -932,7 +1469,13 @@
   }
 
   elements.screenShell.addEventListener("pointerdown", (event) => {
-    if (!state.gestureAvailable || state.unlockBusy || event.button !== 0 ||
+    if (elements.panel.open || state.layoutBusy || state.unlockBusy || event.button !== 0) return;
+    if (screenWakeAvailable()) {
+      event.preventDefault();
+      void unlockPhone();
+      return;
+    }
+    if (frameBlocked() || !state.gestureAvailable ||
         !state.frame || state.pointerStart) {
       return;
     }
@@ -972,7 +1515,7 @@
       clientX: event.clientX,
       clientY: event.clientY,
       startedAt: performance.now(),
-      frameId: state.frame.frameId,
+      frameReference: frameReference(state.frame),
       rect: imageContentRect(),
       mode: state.swipeMode,
     };
@@ -999,13 +1542,32 @@
         skipPendingMove: false,
         releaseFailed: false,
         exitRelease: false,
+        live: false,
+        inFlight: 0,
+        sequence: 0,
+        ackSequence: 0,
+        moveRaf: null,
+        recovering: false,
       };
       state.drag = drag;
       void pumpDrag(drag);
     } else state.pointerStart = start;
   });
 
+  elements.screenShell.addEventListener("keydown", (event) => {
+    if ((event.key === "Enter" || event.key === " ") && !elements.panel.open &&
+        !state.layoutBusy && screenWakeAvailable()) {
+      event.preventDefault();
+      if (!event.repeat) void unlockPhone();
+    }
+  });
+
   elements.screenShell.addEventListener("pointermove", (event) => {
+    if (videoPictureStale()) {
+      invalidateVideoPicture();
+      renderViewerStatus();
+      return;
+    }
     const drag = state.drag;
     if (drag?.localPointers.has(event.pointerId) && !drag.wantEnd) {
       event.preventDefault();
@@ -1025,12 +1587,17 @@
   });
 
   elements.screenShell.addEventListener("pointerup", async (event) => {
+    if (videoPictureStale()) {
+      invalidateVideoPicture();
+      renderViewerStatus();
+      return;
+    }
     const drag = state.drag;
     if (drag?.localPointers.has(event.pointerId)) {
       event.preventDefault();
       const end = normalizedPoint(event, true, drag.rect);
       drag.localPointers.set(event.pointerId, end);
-      queueDragSnapshot(drag);
+      queueDragSnapshot(drag, true);
       drag.localPointers.delete(event.pointerId);
       if (elements.screenShell.hasPointerCapture(event.pointerId)) {
         elements.screenShell.releasePointerCapture(event.pointerId);
@@ -1059,7 +1626,7 @@
       if (distance < 8) {
         await postAction("/api/v1/actions/tap", {
           requestId: requestId(),
-          frameId: start.frameId,
+          ...start.frameReference,
           space: "normalized",
           point: end,
         });
@@ -1070,7 +1637,7 @@
         );
         await postAction("/api/v1/actions/swipe", {
           requestId: requestId(),
-          frameId: start.frameId,
+          ...start.frameReference,
           space: "normalized",
           from: start.point,
           to: end,
@@ -1099,12 +1666,19 @@
 
   document.addEventListener("visibilitychange", () => {
     stopFrameTimer();
-    state.displayedFrameTimes = [];
+    resetClock();
+    resetLiveMetrics();
     if (!document.hidden) {
       pollStatus();
-      scheduleNextFramePoll(0);
+      if (state.screenMode === "video") {
+        state.videoRetryCount = 0;
+        startVideo();
+      }
+      else scheduleNextFramePoll(0);
     } else {
+      stopVideo();
       releaseDragOnExit();
+      stopControl();
       clearLocalPointer();
       elements.touchMarker.dataset.visible = "false";
     }
@@ -1122,9 +1696,13 @@
   elements.releaseDrag.addEventListener("click", () => requestDragEnd(true));
   elements.unlockPhone.addEventListener("click", unlockPhone);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.drag) {
+    if (elements.panel.open) return;
+    if (event.key === "Escape") {
       event.preventDefault();
-      requestDragEnd(true);
+      if (state.drag) requestDragEnd(true);
+      else if (state.pointerStart) clearLocalPointer();
+      else if (state.focusMode) void changeLayout(() => setFocusMode(false));
+      return;
     }
     const direction = {ArrowUp: "UP", ArrowDown: "DOWN", ArrowLeft: "LEFT", ArrowRight: "RIGHT", Enter: "CENTER"}[event.key];
     if (state.isTv && state.focusAvailable && direction &&
@@ -1133,6 +1711,76 @@
       if (!event.repeat) void tvAction("/api/v1/actions/focus", {direction});
     }
   });
+  elements.openPanel.addEventListener("click", () => openPanel("settings", elements.openPanel));
+  elements.connection.addEventListener("click", () => openPanel("status", elements.connection));
+  document.querySelector("#openTvNodes").addEventListener("click", (event) => openPanel("settings", event.currentTarget));
+  elements.closePanel.addEventListener("click", () => elements.panel.close());
+  elements.panel.addEventListener("close", () => state.panelTrigger?.focus());
+  elements.panel.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const controls = [...elements.panel.querySelectorAll(
+      'button:not(:disabled), select:not(:disabled), input:not(:disabled), summary, [tabindex="0"]',
+    )].filter((control) => control.tabIndex >= 0 && control.getClientRects().length);
+    const first = controls[0];
+    const last = controls.at(-1);
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last?.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first?.focus();
+    }
+  });
+  elements.panel.addEventListener("click", (event) => {
+    const rect = elements.panel.getBoundingClientRect();
+    if (event.target === elements.panel && (event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom)) elements.panel.close();
+  });
+  document.querySelectorAll("[data-panel-tab]").forEach((tab) => {
+    tab.addEventListener("click", () => selectPanelTab(tab.dataset.panelTab));
+    tab.addEventListener("keydown", (event) => {
+      const tabs = [...document.querySelectorAll("[data-panel-tab]")];
+      const index = tabs.indexOf(tab);
+      const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
+        : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+          : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
+      if (next === null) return;
+      event.preventDefault();
+      selectPanelTab(tabs[next].dataset.panelTab);
+    });
+  });
+  elements.focusMode.addEventListener("click", () => void changeLayout(() => setFocusMode(true)));
+  elements.restoreControls.addEventListener("click", () => void changeLayout(() => setFocusMode(false)));
+  elements.browserFullscreen.addEventListener("click", () => void changeLayout(() => {
+    elements.panel.close();
+    setFocusMode(true);
+    if (document.fullscreenEnabled && document.documentElement.requestFullscreen) {
+      void document.documentElement.requestFullscreen().catch(() => {
+        showModeNotice("浏览器全屏未开启，已进入网页专注模式");
+      });
+    } else {
+      showModeNotice("当前浏览器不支持全屏，已进入网页专注模式");
+    }
+  }));
+  document.addEventListener("fullscreenchange", () => {
+    elements.fullscreenHint.textContent = document.fullscreenElement
+      ? "浏览器全屏已开启；“显示控制”恢复工具栏。"
+      : "浏览器全屏已退出；网页专注仍可通过“显示控制”恢复。";
+    fitScreen();
+  });
+  function resizeViewport() {
+    requestDragEnd(true);
+    clearLocalPointer();
+    document.documentElement.style.setProperty("--viewport-height", `${window.visualViewport?.height || window.innerHeight}px`);
+    fitScreen();
+  }
+  window.addEventListener("resize", resizeViewport);
+  window.visualViewport?.addEventListener("resize", resizeViewport);
+  window.addEventListener("blur", () => {
+    requestDragEnd(true);
+    clearLocalPointer();
+  });
+  new ResizeObserver(fitScreen).observe(elements.screenStage);
   elements.tvNode.addEventListener("change", renderTvActions);
   document.querySelectorAll("[data-focus-direction]").forEach((button) => {
     button.addEventListener("click", () => tvAction("/api/v1/actions/focus", {direction: button.dataset.focusDirection}));
@@ -1143,7 +1791,7 @@
       if (node) void tvAction("/api/v1/actions/node", {action: button.dataset.nodeAction, selector: nodeSelector(node)});
     });
   });
-  window.addEventListener("pagehide", releaseDragOnExit);
+  window.addEventListener("pagehide", () => { releaseDragOnExit(); stopControl(); stopVideo(); });
 
   document.querySelectorAll("[data-global-action]").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -1183,6 +1831,7 @@
   });
 
   window.addEventListener("beforeunload", () => {
+    stopVideo();
     releaseDragOnExit();
     stopFrameTimer();
     window.clearTimeout(state.configTimer);
@@ -1193,6 +1842,7 @@
   });
 
   async function startPolling() {
+    window.setInterval(renderLiveMetrics, 500);
     await pollStatus(false);
     state.pendingConfig = {frameIntervalMs: state.frameIntervalMs, ...state.pendingConfig};
     state.updatingConfig = true;
@@ -1202,6 +1852,298 @@
     window.setInterval(pollStatus, 2000);
   }
 
+  function frameReference(frame) {
+    return frame.frameId ? {frameId: frame.frameId} : {screenEpoch: frame.screenEpoch};
+  }
+
+  function invalidateVideoPicture() {
+    resetLiveMetrics();
+    requestDragEnd(true);
+    clearLocalPointer();
+    state.frame = null;
+    elements.screenImage.hidden = true;
+    elements.screenVideo.hidden = true;
+    elements.screenEmpty.hidden = false;
+  }
+
+  function stopVideo() {
+    window.clearTimeout(state.videoRetryTimer);
+    state.videoRetryTimer = null;
+    const video = state.video;
+    if (video || state.screenMode === "video") resetLiveMetrics();
+    state.video = null;
+    if (video) {
+      clearInterval(video.heartbeat);
+      clearInterval(video.watchdog);
+      cancelAnimationFrame(video.animation);
+      video.latest?.frame.close();
+      if (video.decoder?.state !== "closed") video.decoder?.close();
+      video.socket.close();
+    }
+    elements.screenVideo.hidden = true;
+    if (state.screenMode === "video") state.frame = null;
+  }
+
+  function videoFallback(reason) {
+    stopVideo();
+    requestDragEnd(true);
+    clearLocalPointer();
+    state.frame = null;
+    state.screenMode = "jpeg";
+    elements.screenMode.value = "jpeg";
+    elements.videoStatus.textContent = `已回到截图模式：${reason}`;
+    showModeNotice(elements.videoStatus.textContent, true, 6000);
+    elements.frameInterval.disabled = false;
+    elements.jpegQuality.disabled = false;
+    state.frameEtag = null;
+    renderViewerStatus();
+    scheduleNextFramePoll(0);
+  }
+
+  function recoverVideo(reason) {
+    stopVideo();
+    if (document.hidden || state.screenMode !== "video") return;
+    invalidateVideoPicture();
+    if (state.videoRetryCount >= VIDEO_RETRY_DELAYS_MS.length) {
+      videoFallback(`视频恢复失败：${reason}`);
+      return;
+    }
+    const delay = VIDEO_RETRY_DELAYS_MS[state.videoRetryCount++];
+    const generation = state.generation;
+    elements.videoStatus.textContent = `正在恢复视频（${state.videoRetryCount}/${VIDEO_RETRY_DELAYS_MS.length}）：${reason}`;
+    state.videoRetryTimer = window.setTimeout(() => {
+      state.videoRetryTimer = null;
+      if (generation === state.generation && !document.hidden && state.screenMode === "video") startVideo();
+    }, delay);
+    renderViewerStatus();
+  }
+
+  function resetVideoDecoder(video) {
+    video.decoder.reset();
+    video.decoder.configure(video.config);
+    video.metadata.clear();
+    video.latest?.frame.close();
+    video.latest = null;
+    video.waitingForKey = true;
+    if (video.socket.readyState === WebSocket.OPEN) video.socket.send("key");
+  }
+
+  function acknowledgeVideo(video, sequence) {
+    if (state.video === video && video.socket.readyState === WebSocket.OPEN &&
+        sequence > video.acknowledged) {
+      video.socket.send(`ack:${sequence}`);
+      video.acknowledged = sequence;
+    }
+  }
+
+  function startVideo() {
+    stopVideo();
+    if (document.hidden) return;
+    if (!state.videoAvailable) return videoFallback("视频需要 HTTPS、浏览器解码支持和手机录屏授权");
+    stopFrameTimer();
+    invalidateVideoPicture();
+    elements.videoStatus.textContent = state.videoRetryCount
+      ? `视频恢复中（${state.videoRetryCount}/${VIDEO_RETRY_DELAYS_MS.length}），等待首帧…`
+      : "视频连接中，等待首帧…";
+    const socket = new WebSocket(`wss://${location.host}/api/v1/screen/video`);
+    socket.binaryType = "arraybuffer";
+    const video = {socket, decoder: null, generation: null, configuring: false,
+      waitingForKey: true, metadata: new Map(), latest: null, animation: 0,
+      acknowledged: 0, lastFrame: performance.now(), stableSince: 0, clockOffset: null};
+    state.video = video;
+    video.heartbeat = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send("ping");
+    }, 2000);
+    video.watchdog = setInterval(() => {
+      if (state.video !== video) return;
+      const idleMs = performance.now() - video.lastFrame;
+      if (idleMs > VIDEO_STALE_MS && state.frame) {
+        invalidateVideoPicture();
+        renderViewerStatus();
+      }
+      if (idleMs > VIDEO_FRAME_TIMEOUT_MS) recoverVideo("视频未收到可显示的画面");
+    }, 250);
+    socket.onerror = () => { if (state.video === video) recoverVideo("视频连接失败"); };
+    socket.onclose = () => { if (state.video === video) recoverVideo("视频连接已断开"); };
+    socket.onmessage = async (event) => {
+      if (state.video !== video) return;
+      try {
+        const packet = event.data;
+        if (!(packet instanceof ArrayBuffer) || packet.byteLength < 5) throw new Error("视频数据格式错误");
+        const length = new DataView(packet).getUint32(0);
+        if (length > 4096 || length + 4 >= packet.byteLength) throw new Error("视频帧头格式错误");
+        const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(packet, 4, length)));
+        if (meta.version !== 1) throw new Error("视频协议版本不支持");
+        const sequence = Number(meta.sequence);
+        if (!Number.isSafeInteger(sequence) || sequence <= 0) throw new Error("视频帧序号错误");
+        const timestamp = Number(meta.timestampUs);
+        if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error("视频时间戳错误");
+        const receivedAt = performance.now();
+        observeInstance(meta.instanceId);
+        if (state.video !== video) return;
+        const generation = `${meta.generation}:${meta.screenEpoch}:${meta.codec}:${meta.width}:${meta.height}`;
+        if (generation !== video.generation) {
+          video.clockOffset = receivedAt - timestamp / 1000;
+          video.generation = generation;
+          video.configuring = true;
+          video.waitingForKey = true;
+          video.metadata.clear();
+          video.latest?.frame.close();
+          video.latest = null;
+          if (video.decoder?.state !== "closed") video.decoder?.close();
+          invalidateVideoPicture();
+          recordMediaBytes(packet.byteLength - 4 - length, receivedAt);
+          acknowledgeVideo(video, sequence);
+          const config = {codec: meta.codec, codedWidth: meta.width, codedHeight: meta.height,
+            optimizeForLatency: true};
+          const support = await VideoDecoder.isConfigSupported(config);
+          if (state.video !== video || video.generation !== generation) return;
+          if (!support.supported) throw new Error(`浏览器不支持 ${meta.codec} 解码`);
+          video.config = config;
+          video.decoder = new VideoDecoder({
+            error: (error) => { if (state.video === video) videoFallback(`视频解码失败：${error.message}`); },
+            output: (frame) => {
+              const metadata = video.metadata.get(frame.timestamp);
+              video.metadata.delete(frame.timestamp);
+              if (state.video !== video || !metadata) { frame.close(); return; }
+              video.latest?.frame.close();
+              video.latest = {frame, meta: metadata};
+              if (!video.animation) video.animation = requestAnimationFrame(() => drawVideo(video));
+            },
+          });
+          video.decoder.configure(config);
+          video.configuring = false;
+          // Configuration detection is async; request an IDR after discarded intervening AUs.
+          if (socket.readyState === WebSocket.OPEN) socket.send("key");
+          return;
+        }
+        recordMediaBytes(packet.byteLength - 4 - length, receivedAt);
+        // The lowest observed offset anchors the two monotonic clocks. This
+        // bounds delay beyond normal transport latency, including queued input.
+        video.clockOffset = Math.min(video.clockOffset, receivedAt - timestamp / 1000);
+        const displayDeadline = Math.min(receivedAt + VIDEO_MAX_DELAY_MS,
+          timestamp / 1000 + video.clockOffset + VIDEO_MAX_DELAY_MS);
+        if (video.configuring) {
+          acknowledgeVideo(video, sequence);
+          return;
+        }
+        // Network bursts can enqueue several AUs before decoder callbacks run.
+        // Bound real decode delay as well as count; do not reset a healthy burst.
+        const oldest = video.metadata.values().next().value;
+        if (video.decoder.decodeQueueSize >= 30 || (oldest && receivedAt > oldest.displayDeadline)) {
+          resetVideoDecoder(video);
+        }
+        if (receivedAt > displayDeadline) {
+          if (!video.waitingForKey) resetVideoDecoder(video);
+          else if (meta.keyFrame && socket.readyState === WebSocket.OPEN) socket.send("key");
+          acknowledgeVideo(video, sequence);
+          return;
+        }
+        if (video.waitingForKey && !meta.keyFrame) {
+          acknowledgeVideo(video, sequence);
+          return;
+        }
+        video.waitingForKey = false;
+        video.metadata.set(timestamp, {...meta, sequence, bytes: packet.byteLength - 4 - length,
+          receivedAt, displayDeadline});
+        if (video.metadata.size > 32) throw new Error("视频解码停滞");
+        video.decoder.decode(new EncodedVideoChunk({type: meta.keyFrame ? "key" : "delta",
+          timestamp, data: new Uint8Array(packet, 4 + length)}));
+      } catch (error) {
+        if (state.video === video) videoFallback(error.message);
+      }
+    };
+  }
+
+  function drawVideo(video) {
+    video.animation = 0;
+    const picture = video.latest;
+    video.latest = null;
+    if (!picture) return;
+    const {frame, meta} = picture;
+    try {
+      if (state.video !== video || document.hidden) return;
+      if (performance.now() > meta.displayDeadline) {
+        resetVideoDecoder(video);
+        acknowledgeVideo(video, meta.sequence);
+        return;
+      }
+      const canvas = elements.screenVideo;
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      canvas.getContext("2d").drawImage(frame, 0, 0, canvas.width, canvas.height);
+      acknowledgeVideo(video, meta.sequence);
+      state.frame = {screenEpoch: meta.screenEpoch,
+        source: {width: meta.sourceWidth, height: meta.sourceHeight},
+        image: {width: canvas.width, height: canvas.height, bytes: meta.bytes}};
+      canvas.hidden = false;
+      elements.screenEmpty.hidden = true;
+      elements.screenShell.style.aspectRatio = `${meta.sourceWidth} / ${meta.sourceHeight}`;
+      fitScreen();
+      elements.frameStatus.textContent = `视频 · ${meta.generation}`;
+      elements.frameSizeStatus.textContent = formatBytes(meta.bytes);
+      const now = performance.now();
+      if (!video.stableSince || now - video.lastFrame > VIDEO_STALE_MS) video.stableSince = now;
+      video.lastFrame = now;
+      if (now - video.stableSince >= VIDEO_STABLE_MS) state.videoRetryCount = 0;
+      elements.frameLatencyStatus.textContent = `${Math.round(now - meta.receivedAt)} ms`;
+      recordDisplayedFrame(now, meta.timestampUs);
+      elements.videoStatus.textContent = "视频模式 · H.264";
+      setError();
+    } catch (error) {
+      if (state.video === video) videoFallback(error.message);
+    } finally {
+      frame.close();
+    }
+  }
+
+  function showModeNotice(message, error = false, durationMs = 2500) {
+    window.clearTimeout(state.modeNoticeTimer);
+    elements.modeNotice.textContent = message;
+    elements.modeNotice.hidden = !message;
+    elements.modeNotice.dataset.error = String(error);
+    if (message) state.modeNoticeTimer = window.setTimeout(() => {
+      if (!error) elements.modeNotice.textContent = "";
+      elements.modeNotice.hidden = true;
+    }, durationMs);
+  }
+
+  function setScreenMode(nextMode) {
+    state.autoVideoPending = false;
+    state.videoRetryCount = 0;
+    state.screenMode = nextMode;
+    elements.screenMode.value = nextMode;
+    showModeNotice("");
+    resetLiveMetrics();
+    elements.frameInterval.disabled = state.screenMode === "video";
+    elements.jpegQuality.disabled = state.screenMode === "video";
+    if (state.screenMode === "video") startVideo();
+    else {
+      stopVideo();
+      state.frame = null;
+      state.frameEtag = null;
+      elements.videoStatus.textContent = "截图模式";
+      scheduleNextFramePoll(0);
+    }
+  }
+
+  elements.screenMode.addEventListener("change", () => {
+    const nextMode = elements.screenMode.value;
+    elements.screenMode.value = state.screenMode;
+    void changeLayout(() => {
+      setScreenMode(nextMode);
+      state.preferredScreenMode = nextMode;
+      try {
+        localStorage.setItem(SCREEN_MODE_STORAGE_KEY, nextMode);
+      } catch {
+        // Keep the selected mode for this page when browser storage is unavailable.
+      }
+    });
+  });
+
+  resizeViewport();
   renderDragControls();
   startPolling();
 })();

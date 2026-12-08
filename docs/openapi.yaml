@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Phone and TV Control API
-  version: 1.12.0
+  version: 1.13.0
   description: |
     Screen capture and explicit remote-control API for an Android device.
     All responses close the HTTP connection. Frame images retain the newest six
@@ -97,6 +97,13 @@ paths:
   /api/v1/status:
     get:
       operationId: getStatus
+      description: |
+        deviceState reports actual display and keyguard state, independently of
+        captured pixels. The phone Web viewer uses interactive=false or
+        keyguardLocked=true to offer screen-tap wake via the existing unlock
+        action, without sending a coordinate tap or drag. A black captured image
+        alone does not trigger wake. Secure keyguards still require on-device
+        verification.
       responses:
         "200":
           description: Runtime and permission state.
@@ -248,6 +255,117 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppList"
+  /api/v1/control:
+    get:
+      operationId: connectControl
+      summary: Persistent same-origin WSS action channel.
+      description: |
+        HTTPS 9443 only. Origin must equal https://Host; this is not caller authentication.
+        Independent of the video socket and of recording permission. Reads stay on HTTP.
+        The server first sends {"type":"ready","version":1,"instanceId":"...","clockSync":true}.
+        clockSync is optional; only probe when true. Send text "clock:<id>" with
+        an id of 1..128 characters. The same worker replies
+        {"type":"clock","id":"...","instanceId":"...","receiveTimeUs":"...","sendTimeUs":"..."}.
+        Timestamps use System.nanoTime()/1000, shared with status and media.
+        receiveTimeUs is sampled on message receipt; sendTimeUs just before reply
+        serialization/send. Apply the status.clock four-timestamp formula to exclude
+        worker processing/queue time. Clock probes bypass action validation/cache/ownership,
+        but share the bounded queue and separate adjacent move groups.
+        Keep at most one probe in flight and probe only when no actions await receipts
+        and the socket has no buffered bytes. A clock probe also satisfies the idle timeout.
+        Send UTF-8 text {"path":"/api/v1/actions/...","body":{...}} for tap, swipe,
+        drag, global, unlock, text, node, focus or launch. body has the same fields
+        as its POST endpoint, with requestId and current instanceId required.
+        Each message is limited to 16 KiB; send text "ping" every 2 seconds
+        (10-second idle read timeout). A dedicated worker executes actions in receipt order.
+        Replies are {"type":"result","requestId":"...","instanceId":"...",
+        "httpStatus":200,"body":{...}}; inspect both httpStatus and body as for HTTP.
+        The action cache is shared with HTTP (latest 256 results). A queued or
+        executing requestId returns duplicate_request_in_progress on retry.
+        A drag belongs to the connection which successfully executed its START.
+        Cached START replies do not establish ownership; MOVE/END without ownership
+        return 409 drag_not_owned. Reconnect by observing state and starting anew.
+        Only adjacent pending ordinary MOVE targets with the same drag, screen
+        geometry and ordered pointer IDs may be replaced. Set body.boundary=true
+        on a final target before removing a pointer, or any move which must execute.
+        Pointer set changes automatically form boundaries. START, END, boundary
+        moves and other actions are never coalesced. Replaced moves receive 202
+        body.status=superseded, with requestId and detail; they have no drag result
+        and are cached without execution. An executing segment cannot be replaced.
+        At most 64 messages, including superseded receipts, may await the worker.
+        Overflow or invalid frame type/oversized message closes the connection.
+        Disconnect cancels pending requests and releases this connection's drags;
+        an executing gesture releases after cancellation/current segment completion.
+        Never automatically replay an action on HTTP after sending it on WSS
+        without a receipt. HTTP fallback is safe before sending any action on an attempt.
+      responses:
+        "101":
+          description: WebSocket Upgrade; ready and per-request result messages follow.
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+  /api/v1/screen/video:
+    get:
+      operationId: subscribeScreenVideo
+      summary: Phone H.264 video over same-origin WSS.
+      description: |
+        Upgrade is available only on HTTPS 9443, with a valid MediaProjection session.
+        Origin must equal https://Host. HTTP 9080, TV and accessibility-only capture
+        do not provide video. This Origin check is not caller authentication.
+        A successful Upgrade stays open until the viewer or projection closes.
+        Send text "ping" every 2 seconds (10-second idle read timeout); text "key"
+        requests an IDR. After displaying or intentionally discarding a frame,
+        send text "ack:<sequence>" to cumulatively acknowledge that frame and all
+        preceding frames on this connection. A sequence starts at 1 per connection,
+        increases across encoder generations, and must not exceed the last sent value.
+        At most 3 frames may be unacknowledged; the sender waits for credit without
+        blocking capture. A pending acknowledgement older than 3 seconds closes the
+        connection (checked every 100 ms), including a blocked write. Before sending,
+        frames older than 250 ms by the device's monotonic media clock are discarded;
+        dependent queued frames are cleared and delivery resumes at a fresh IDR.
+        The Web viewer also discards frames whose transit/decode delay exceeds
+        250 ms beyond the best observed arrival offset of the session's monotonic
+        media clock. This does not estimate absolute one-way network latency.
+        After 1 second without a displayed picture, Web coordinate input pauses
+        and held pointers release. Transport or no-picture failures retry up to
+        3 times, after 0.5, 1 and 2 seconds. Each attempt allows 4 seconds without
+        a displayed picture; 5 seconds of stable pictures renews the retry budget.
+        Exhaustion falls back to JPEG. Recording loss or unsupported decoding
+        falls back directly. Selecting JPEG or hiding/leaving the page cancels
+        pending retries; recovery never replays a prior press.
+        These are queue budgets, not a guaranteed end-to-end latency.
+        At most 8 viewers share one encoder. The last viewer leaving
+        stops encoding without revoking recording permission.
+        Each binary WebSocket message contains one complete access unit:
+        uint32 big-endian JSON-header byte length, UTF-8 JSON header, Annex B H.264.
+        Header: type=frame, version=1, instanceId, generation, screenEpoch,
+        sourceWidth, sourceHeight, width, height, codec, timestampUs, keyFrame, sequence.
+        generation, screenEpoch, timestampUs and sequence are decimal strings. timestampUs
+        is System.nanoTime()/1000 sampled at the start of this application's
+        texture acquisition/rendering, before encoding, not a wall-clock time
+        or the source display's composition timestamp. It shares the clock
+        exposed by GET /api/v1/status. The Web viewer estimates sample-to-draw
+        latency using that clock calibration; this is separate from the
+        best-arrival offset used above to discard queued video.
+        codec is avc1.PPCCLL from the encoder's actual SPS. Key frames include
+        SPS/PPS and IDR. WebCodecs uses Annex B (omit decoder description).
+        Configure anew after generation/codec/dimension changes, wait for an IDR
+        after dropping encoded data, and close every VideoFrame after display.
+        Target 30 FPS, 700 kbps, maximum dimension 1280, baseline AVC without B frames;
+        actual performance and decoding depend on the device and browser.
+        Video frames do not allocate JPEG frameIds. Actions may instead send the
+        displayed frame's screenEpoch together with instanceId. Never send frameId
+        and screenEpoch together. A geometry change invalidates old epochs.
+      responses:
+        "101":
+          description: WebSocket Upgrade; binary screen access units follow.
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
   /api/v1/screen/latest:
     get:
       operationId: getLatestFrame
@@ -547,7 +665,7 @@ paths:
         To finish all pointers use end, not an empty pointers array.
         Accessibility delays new pointers by 1 ms when continuing existing ones.
         If a move both removes and adds IDs, accessibility first releases removed
-        pointers in a separate 60 ms segment, retaining all others, then adds new ones.
+        pointers in a separate 16 ms segment, retaining all others, then adds new ones.
         Accessibility also limits cumulative new presses before all pointers lift
         to capabilities.maxTouchStarts (10): Android's injector does not recycle
         lifted pointer IDs during that interval. Exceeding it returns 409
@@ -562,7 +680,7 @@ paths:
         Coordinates are rounded to physical pixels; returned normalized point
         reflects the rounded endpoint. end releases all pointers at their last endpoints.
         An executing segment cannot be paused instantly; use short segments when
-        observations are needed. Moves have durationMs 50..5000, default 200.
+        observations are needed. Moves have durationMs 32..5000, default 200.
         At most one session is active. Use one caller-generated dragId across
         phases and a distinct requestId for EACH segment. Serially await each
         response before moving again. All other action endpoints reject requests
@@ -1179,6 +1297,26 @@ components:
       type: object
       required: [service, instanceId, controlBackend, controlConnected, deviceType, capabilities, deviceState, authenticationRequired, https, guideUrl, openapiUrl, accessibilityConnected, textInputAvailable, uiAvailable, dragAvailable, capture, server]
       properties:
+        clock:
+          type: object
+          description: |
+            Optional APK monotonic clock calibration, absent on standalone TV Shell.
+            Both values use System.nanoTime()/1000 and are decimal strings.
+            receiveTimeUs is sampled before building status; sendTimeUs immediately
+            after building status and before serializing/sending the response.
+            A client recording request start t0 and full response arrival t3
+            (in monotonic milliseconds) estimates client-minus-device offset as
+            (t0+t3-(receiveTimeUs+sendTimeUs)/1000)/2 and clock error as
+            (t3-t0-(sendTimeUs-receiveTimeUs)/1000)/2. Transport asymmetry limits
+            this estimate; it does not measure physical display or input latency.
+          required: [receiveTimeUs, sendTimeUs]
+          properties:
+            receiveTimeUs:
+              type: string
+              pattern: '^[0-9]+$'
+            sendTimeUs:
+              type: string
+              pattern: '^[0-9]+$'
         instanceId:
           $ref: "#/components/schemas/InstanceId"
         service:
@@ -1195,6 +1333,34 @@ components:
           description: Runtime UiMode television or Leanback/television feature detection.
         capabilities:
           $ref: "#/components/schemas/DeviceCapabilities"
+        video:
+          type: object
+          description: Phone APK video state. Optional on standalone TV Shell; unavailable there.
+          properties:
+            available:
+              type: boolean
+              description: Recording session exists; encoder and browser support are verified on subscription.
+            active:
+              type: boolean
+            subscribers:
+              type: integer
+              minimum: 0
+              maximum: 8
+            url:
+              type: string
+              enum: [/api/v1/screen/video]
+            transport:
+              type: string
+              enum: [wss]
+            codec:
+              type: string
+              enum: [h264]
+            maxFps:
+              type: integer
+              enum: [30]
+            maxDimension:
+              type: integer
+              enum: [1280]
         deviceState:
           $ref: "#/components/schemas/DeviceState"
         authenticationRequired:
@@ -1325,6 +1491,9 @@ components:
         screenCapture:
           type: boolean
           description: A screen-capture backend is available via accessibility screenshot, MediaProjection, or UiAutomation.
+        screenVideo:
+          type: boolean
+          description: Phone recording session is available for WSS video; optional on standalone TV Shell.
         coordinateGestures:
           type: boolean
           description: Capture and gestures are active (accessibility API 24+ or shell API 22+).
@@ -1404,6 +1573,18 @@ components:
         capturedAt:
           type: string
           format: date-time
+        sampledAtMonotonicUs:
+          type: string
+          pattern: '^[0-9]+$'
+          description: |
+            Optional APK System.nanoTime()/1000 sampled immediately after acquiring
+            the ImageReader image, including any wait before JPEG encoding.
+            Android 11+ accessibility screenshots convert ScreenshotResult.timestamp
+            (uptimeMillis) to this domain at callback entry; an invalid/out-of-range
+            timestamp falls back to the time before the screenshot request.
+            Video-backed JPEG uses the texture acquisition/render start.
+            Shares the status/control clock; Image.timestamp is not used.
+            Missing on sources without this clock (including standalone TV Shell).
         source:
           type: object
           required: [width, height, rotation, densityDpi]
@@ -1487,13 +1668,17 @@ components:
           maximum: 1
     TapRequest:
       type: object
-      required: [requestId, frameId, space, point]
+      required: [requestId, space, point]
+      allOf:
+        - $ref: "#/components/schemas/ScreenReference"
       properties:
         instanceId:
           $ref: "#/components/schemas/InstanceId"
         requestId:
           $ref: "#/components/schemas/RequestId"
         frameId:
+          type: string
+        screenEpoch:
           type: string
         space:
           type: string
@@ -1502,13 +1687,17 @@ components:
           $ref: "#/components/schemas/NormalizedPoint"
     SwipeRequest:
       type: object
-      required: [requestId, frameId, space, from, to, durationMs]
+      required: [requestId, space, from, to, durationMs]
+      allOf:
+        - $ref: "#/components/schemas/ScreenReference"
       properties:
         instanceId:
           $ref: "#/components/schemas/InstanceId"
         requestId:
           $ref: "#/components/schemas/RequestId"
         frameId:
+          type: string
+        screenEpoch:
           type: string
         space:
           type: string
@@ -1534,7 +1723,9 @@ components:
           enum: [BACK, HOME, RECENTS]
     DragStartRequest:
       type: object
-      required: [requestId, dragId, phase, frameId]
+      required: [requestId, dragId, phase]
+      allOf:
+        - $ref: "#/components/schemas/ScreenReference"
       oneOf:
         - required: [point]
         - required: [pointers]
@@ -1550,6 +1741,8 @@ components:
           enum: [start]
         frameId:
           type: string
+        screenEpoch:
+          type: string
         space:
           type: string
           enum: [normalized]
@@ -1560,7 +1753,9 @@ components:
           $ref: "#/components/schemas/DragPointers"
     DragMoveRequest:
       type: object
-      required: [requestId, dragId, phase, frameId]
+      required: [requestId, dragId, phase]
+      allOf:
+        - $ref: "#/components/schemas/ScreenReference"
       oneOf:
         - required: [point]
         - required: [pointers]
@@ -1577,6 +1772,9 @@ components:
         frameId:
           type: string
           description: Must refer to the same screen epoch and dimensions as start.
+        screenEpoch:
+          type: string
+          description: Must match start and the current screen geometry.
         space:
           type: string
           enum: [normalized]
@@ -1587,9 +1785,28 @@ components:
           $ref: "#/components/schemas/DragPointers"
         durationMs:
           type: integer
-          minimum: 50
+          minimum: 32
           maximum: 5000
           default: 200
+    ScreenReference:
+      type: object
+      description: JPEG frame reference or displayed video geometry; coordinates use server-owned source dimensions.
+      oneOf:
+        - required: [frameId]
+          not:
+            required: [screenEpoch]
+        - required: [screenEpoch, instanceId]
+          not:
+            required: [frameId]
+      properties:
+        frameId:
+          type: string
+          pattern: "^[0-9]+$"
+        screenEpoch:
+          type: string
+          pattern: "^[0-9]+$"
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
     DragPointer:
       type: object
       required: [id, point]

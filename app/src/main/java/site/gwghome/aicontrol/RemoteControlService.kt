@@ -51,6 +51,7 @@ class RemoteControlService : Service() {
                 if (profile.isTv) captureController?.demand else phoneCaptureRouter
             },
             httpsStatus = { certificates?.publicStatus() },
+            videoStream = { captureController?.video },
         ).also {
             it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
         }

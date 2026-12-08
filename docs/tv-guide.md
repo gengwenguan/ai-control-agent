@@ -4,6 +4,21 @@
 “观察页面 → 选择动作 → 等待变化 → 确认结果”执行用户任务。
 电视优先使用可唯一识别的控件或遥控器方向键；自绘页面结合截图操作。
 同一 APK 支持普通无障碍和独立 Shell 两种后端，必须按当前后端选择操作方式。
+本版 H.264/WSS 视频只支持手机的 MediaProjection 录屏路径；
+电视继续使用原有按需截图，Web 不启用视频选项。
+画面左上角的半透明指标显示实际绘制 FPS 和近 3 秒接收媒体码率，
+不拦截画面操作，专注模式仍可见。端到端延时需要 APK 的可选
+单调时钟校准与帧 `sampledAtMonotonicUs`；APK 优先使用宣告 `clockSync:true`
+的控制 WSS，缺少此能力时使用 `status.clock`。独立 TV Shell 尚未提供这些字段，
+显示“—”，不以 UTC 时间或请求耗时冒充端到端延时。
+APK 端到端估计范围是本应用采样 / 开始处理画面到浏览器绘制，
+不包含输入等待或物理屏幕显示；校准误差与原有局部耗时见“更多 → 状态”。
+Web 主页面保留方向与确认；“页面控件”一键打开更多设置中的焦点、
+控件选择和点击 / 滚动操作。设置、状态和帮助按需打开，面板内的键盘操作
+不会转发为电视方向键。截图或控件树不可用时，有原生按键能力且控制连接
+正常的方向与确认仍可使用；控件树操作按其实际能力停用。
+手机视频的发送窗口及 `ack:<sequence>` 确认规则见 [OpenAPI](openapi.yaml)；
+这些规则不改变电视的截图接口。
 **剧集搜索与播放必须通过电视主界面的内置入口完成，不要通过其他软件播放。**
 
 ## 当前设备与能力
@@ -16,6 +31,8 @@
 `runtime.https` 在 TV 和独立 Shell 模式返回 `enabled:false`、`active:false`、
 `state:"unavailable"`。域名与 HTTPS 9443 目前仅由普通手机 App 的可选增强提供，
 不改变电视 HTTP 部署、控制权限或调用者鉴权状态。
+手机 HTTPS Web 的动作使用独立 `/api/v1/control` WSS，并与 HTTP 共用校验和去重。
+电视与独立 Shell 继续使用现有 HTTP 控制，不需要接入该长连接。
 `capabilities` 表示当前服务能力，具体应用仍可能拒绝操作：
 
 | 字段 | 含义 |
@@ -366,7 +383,7 @@ Content-Type: application/json
 {"requestId":"tv-drag-move-001","dragId":"tv-drag-001","phase":"move","frameId":"124","space":"normalized","point":{"x":0.6,"y":0.5},"durationMs":300}
 ```
 
-move 延续同一个触点，durationMs 为 50–5000，默认 200；
+move 延续同一个触点，durationMs 为 32–5000，默认 200；
 新帧编号可以不同，但对应 screenEpoch 和原屏尺寸必须与 start 一致。
 Shell 不对坐标强制取整，响应 drag.point 表示该段结束位置，不是移动中的实时位置。
 
