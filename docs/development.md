@@ -107,7 +107,7 @@ Windows 对应使用 `.venv\Scripts\python.exe`。
 以及累计按下限额、服务端拒绝时保留已有触点和无限额后端的反复换指。
 `DragGestureTest.kt` 和 `DragGestureInstrumentedTest.kt` 覆盖续接段构造与触点替换规则；
 前者的 8 个用例随 JVM 单测运行。后者的 4 个设备用例需要 API 26+，
-使用真实 Android Path/StrokeDescription，当前未运行；
+使用真实 Android Path/StrokeDescription，已在 Android 9（API 28）设备上全部通过；
 浏览器替身通过不等于手机注入链路已验收。
 
 ## 实机验证

@@ -55,4 +55,7 @@ dependencies {
     implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
 
     testImplementation("junit:junit:4.13.2")
+    androidTestCompileOnly(files(androidComponents.sdkComponents.sdkDirectory.map {
+        it.file("platforms/android-${android.compileSdk}/optional/android.test.base.jar")
+    }))
 }
