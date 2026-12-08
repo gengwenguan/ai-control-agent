@@ -141,7 +141,7 @@ AI 需要 HTTP GET/POST 工具；查看 JPEG 还需要图片查看能力。
 | `GET /api/v1/screen/latest.jpg` | 同一次响应中的 JPEG 和帧元数据 |
 | `POST /api/v1/actions/tap` | `requestId, frameId, space, point` |
 | `POST /api/v1/actions/swipe` | `requestId, frameId, space, from, to, durationMs` |
-| `POST /api/v1/actions/drag` | `requestId, dragId, phase`，start/move 还需 frameId/point |
+| `POST /api/v1/actions/drag` | `requestId, dragId, phase`，start/move 还需 frameId 和 point 或 pointers |
 | `GET /api/v1/drag` | 当前是否按住；无动作，不延长按住时间 |
 | `GET/POST /api/v1/config/capture` | 读取 / 修改截图质量和间隔 |
 
@@ -382,6 +382,16 @@ end 在最后位置松开，不需要 frameId、point 或有效截图。用 `/ap
 按住时其他动作都返回 `drag_in_progress`，应先 end 再按方向键或启动应用。
 30 秒空闲、屏幕时期失效会自动松开；不要把断开客户端当作可靠的松开方式。
 动作响应丢失时先查当前 dragId/active，不能盲目再发 start。
+
+同一会话可同步控制多个触点，start/move 用 `pointers:[{id,point},…]` 替代 point。
+每次 move 提交完整按住集合：保留的 id 持续移动，新增 id 按下，缺失 id 抬起。
+上限读取 `capabilities.maxTouchPoints`，当前两后端均限制为 10；TV 应用可能不处理触摸。
+无障碍全部松开前累计最多按下 `capabilities.maxTouchStarts`（10）次；
+`drag.remainingTouchStarts` 返回剩余次数，超额返回 `touch_limit_reached`，
+原触点保持。全部松开后重置；Shell 这两个字段为 null，可持续换指。
+end 释放全部指针，drag.pointers 为空；旧 point 等价于 id 0，仍可使用。
+触屏浏览器持续拖动时自动区分各指，普通鼠标仍为单指。
+具体增减规则、Android 9 续接时序和多指示例见 [分段拖动指南](drag-guide.md#多指同时操作)。
 
 ## 捕获配置与错误恢复
 

@@ -61,6 +61,8 @@
     swipeMode: loadSwipeMode(),
     gestureAvailable: false,
     dragAvailable: false,
+    maxTouchPoints: 1,
+    maxTouchStarts: null,
     drag: null,
     isTv: false,
     controlBackend: null,
@@ -262,6 +264,8 @@
       state.focusAvailable = Boolean(status.capabilities?.focusNavigation);
       state.gestureAvailable = Boolean(status.capabilities?.coordinateGestures);
       state.dragAvailable = Boolean(status.dragAvailable);
+      state.maxTouchPoints = Math.max(1, status.capabilities?.maxTouchPoints || 1);
+      state.maxTouchStarts = status.capabilities?.maxTouchStarts ?? null;
       state.unlockAvailable = !state.isTv && Boolean(status.capabilities?.unlockToHome);
       if (!state.dragAvailable && state.gestureAvailable && !state.drag) state.swipeMode = "swipe";
       renderDeviceMode();
@@ -512,7 +516,7 @@
       ? "拖动后松开鼠标，设备执行整段滑动；轻点可点击。"
       : !state.dragAvailable
         ? "持续拖动不可用，请检查无障碍权限或更新手机远控。"
-        : "按住鼠标移动，停住可观察画面；松开鼠标或按 Esc 结束。30 秒未移动会自动松开。";
+        : `按住鼠标或手指移动，触屏最多支持 ${state.maxTouchPoints} 指同时操作；抬起一指不影响其余手指。${state.maxTouchStarts === null ? "" : `一次连续操作最多累计按下 ${state.maxTouchStarts} 次，全部松开后重置。`}按 Esc 或“松开”结束全部触点，30 秒未操作会自动松开。`;
     document.querySelectorAll("[data-global-action]").forEach((button) => {
       button.disabled = Boolean(drag) || state.unlockBusy;
     });
@@ -686,8 +690,11 @@
   function clearLocalPointer() {
     const pointer = state.pointerStart;
     state.pointerStart = null;
-    if (pointer && elements.screenShell.hasPointerCapture(pointer.pointerId)) {
-      elements.screenShell.releasePointerCapture(pointer.pointerId);
+    const ids = [...(state.drag?.localPointers.keys() || [])];
+    state.drag?.localPointers.clear();
+    if (pointer) ids.push(pointer.pointerId);
+    for (const id of ids) {
+      if (elements.screenShell.hasPointerCapture(id)) elements.screenShell.releasePointerCapture(id);
     }
   }
 
@@ -708,19 +715,38 @@
       && Math.round(left.y * (drag.height - 1)) === Math.round(right.y * (drag.height - 1));
   }
 
-  async function postDrag(drag, phase, point = null) {
+  function sameDragPointers(drag, left, right) {
+    return left.length === right.length && left.every((pointer) => {
+      const other = right.find((item) => item.id === pointer.id);
+      return other && sameDragPoint(drag, pointer.point, other.point);
+    });
+  }
+
+  function queueDragSnapshot(drag, boundary = false) {
+    const pointers = [...drag.localPointers].map(([id, point]) => ({id, point: {...point}}));
+    if (!pointers.length) return;
+    const last = drag.pending.at(-1);
+    // Coalesce movement, but never discard a press/release between responses.
+    if (last && !last.boundary && !boundary) last.pointers = pointers;
+    else drag.pending.push({pointers, boundary});
+    void pumpDrag(drag);
+  }
+
+  async function postDrag(drag, phase, pointers = null) {
     if (drag.instanceId !== state.instanceId) throw serviceRestartedError();
     const body = {
       requestId: requestId(),
       dragId: drag.id,
       phase,
     };
-    if (point) {
+    if (pointers) {
       const frame = phase === "start" ? drag.startFrame : state.frame;
       if (!frame || frame.screenEpoch !== drag.screenEpoch) {
         throw new Error("屏幕已变化，请结束拖动后重新操作");
       }
-      Object.assign(body, {frameId: frame.frameId, space: "normalized", point});
+      Object.assign(body, {frameId: frame.frameId, space: "normalized"});
+      if (drag.multiTouch) body.pointers = pointers;
+      else body.point = pointers[0].point;
       if (phase === "move") body.durationMs = DRAG_DURATION_MS;
     }
     const response = await apiFetch("/api/v1/actions/drag", {
@@ -733,10 +759,12 @@
     if (!response.ok) {
       const error = new Error(result.detail || `HTTP ${response.status}`);
       error.code = result.code;
+      error.drag = result.drag;
       throw error;
     }
     scheduleNextFramePoll(0);
-    return result.drag;
+    if (!pointers) return [];
+    return drag.multiTouch ? result.drag.pointers : [{id: pointers[0].id, point: result.drag.point}];
   }
 
   async function endRemoteDrag(drag) {
@@ -756,20 +784,37 @@
     renderDragControls();
     try {
       if (!drag.started) {
-        const info = await postDrag(drag, "start", drag.startPoint);
+        drag.pointers = await postDrag(drag, "start", drag.startPointers);
         drag.started = true;
-        drag.point = info.point;
-      } else if (!drag.skipPendingMove && !sameDragPoint(drag, drag.point, drag.target)) {
-        // Keep only the newest pointer target. Never queue every mousemove.
-        const target = {...drag.target};
-        const info = await postDrag(drag, "move", target);
-        drag.point = info.point;
-      } else if (drag.wantEnd) {
-        await endRemoteDrag(drag);
+      } else {
+        const next = drag.skipPendingMove ? null : drag.pending.shift();
+        if (next) {
+          if (!sameDragPointers(drag, drag.pointers, next.pointers)) {
+            drag.pointers = await postDrag(drag, "move", next.pointers);
+          }
+        } else if (drag.wantEnd) {
+          await endRemoteDrag(drag);
+        }
       }
       if (state.drag === drag) setError("", "action");
     } catch (error) {
       if (state.drag !== drag || error.code === "service_restarted") return;
+      if (error.code === "touch_limit_reached" && error.drag?.pointers) {
+        drag.pointers = error.drag.pointers;
+        if (state.maxTouchStarts !== null) {
+          drag.touchStarts = state.maxTouchStarts - error.drag.remainingTouchStarts;
+        }
+        for (const id of drag.localPointers.keys()) {
+          if (drag.pointers.some((pointer) => pointer.id === id)) continue;
+          drag.localPointers.delete(id);
+          if (elements.screenShell.hasPointerCapture(id)) elements.screenShell.releasePointerCapture(id);
+        }
+        drag.pending = [];
+        if (drag.localPointers.size && !drag.wantEnd) queueDragSnapshot(drag, true);
+        else drag.wantEnd = true;
+        setError(error.message, "action");
+        return;
+      }
       clearLocalPointer();
       // The first press may have reached the phone even if its response was lost.
       // Recovery must only release it, never submit another press.
@@ -788,7 +833,7 @@
       if (state.drag === drag) {
         renderDragControls();
         if (!drag.releaseFailed && !drag.exitRelease &&
-            (drag.wantEnd || !sameDragPoint(drag, drag.point, drag.target))) {
+            (drag.wantEnd || drag.pending.length)) {
           void pumpDrag(drag);
         }
       } else if (drag.exitRelease && drag.instanceId === state.instanceId) {
@@ -888,9 +933,10 @@
 
   elements.screenShell.addEventListener("pointerdown", (event) => {
     if (!state.gestureAvailable || state.unlockBusy || event.button !== 0 ||
-        !state.frame || state.pointerStart || state.drag) {
+        !state.frame || state.pointerStart) {
       return;
     }
+    if (state.drag?.wantEnd) return;
     if (state.swipeMode === "drag" && !state.dragAvailable) {
       setError("持续拖动不可用，请检查无障碍权限或更新手机远控", "action");
       return;
@@ -899,9 +945,28 @@
     if (!point) {
       return;
     }
+    if (state.drag) {
+      const drag = state.drag;
+      if (drag.localPointers.has(event.pointerId)) return;
+      if (drag.localPointers.size >= state.maxTouchPoints) {
+        setError(`当前后端最多支持 ${state.maxTouchPoints} 个触点`, "action");
+        return;
+      }
+      if (state.maxTouchStarts !== null && drag.touchStarts >= state.maxTouchStarts) {
+        setError("本次连续操作的按下次数已达上限，请全部松开后重试", "action");
+        return;
+      }
+      event.preventDefault();
+      elements.screenShell.setPointerCapture(event.pointerId);
+      drag.localPointers.set(event.pointerId, point);
+      drag.touchStarts++;
+      showTouchMarker(point, true);
+      queueDragSnapshot(drag, true);
+      return;
+    }
     event.preventDefault();
     elements.screenShell.setPointerCapture(event.pointerId);
-    state.pointerStart = {
+    const start = {
       pointerId: event.pointerId,
       point,
       clientX: event.clientX,
@@ -921,9 +986,13 @@
         screenEpoch: state.frame.screenEpoch,
         width: state.frame.source.width,
         height: state.frame.source.height,
-        startPoint: point,
-        point,
-        target: point,
+        multiTouch: state.maxTouchPoints > 1,
+        rect: start.rect,
+        startPointers: [{id: event.pointerId, point}],
+        pointers: [{id: event.pointerId, point}],
+        localPointers: new Map([[event.pointerId, point]]),
+        touchStarts: 1,
+        pending: [],
         started: false,
         busy: false,
         wantEnd: false,
@@ -933,10 +1002,19 @@
       };
       state.drag = drag;
       void pumpDrag(drag);
-    }
+    } else state.pointerStart = start;
   });
 
   elements.screenShell.addEventListener("pointermove", (event) => {
+    const drag = state.drag;
+    if (drag?.localPointers.has(event.pointerId) && !drag.wantEnd) {
+      event.preventDefault();
+      const point = normalizedPoint(event, true, drag.rect);
+      drag.localPointers.set(event.pointerId, point);
+      showTouchMarker(point, true);
+      queueDragSnapshot(drag);
+      return;
+    }
     const start = state.pointerStart;
     if (!start || start.pointerId !== event.pointerId) {
       return;
@@ -944,13 +1022,24 @@
     event.preventDefault();
     const point = normalizedPoint(event, true, start.rect);
     showTouchMarker(point, true);
-    if (start.mode === "drag" && state.drag && !state.drag.wantEnd) {
-      state.drag.target = point;
-      void pumpDrag(state.drag);
-    }
   });
 
   elements.screenShell.addEventListener("pointerup", async (event) => {
+    const drag = state.drag;
+    if (drag?.localPointers.has(event.pointerId)) {
+      event.preventDefault();
+      const end = normalizedPoint(event, true, drag.rect);
+      drag.localPointers.set(event.pointerId, end);
+      queueDragSnapshot(drag);
+      drag.localPointers.delete(event.pointerId);
+      if (elements.screenShell.hasPointerCapture(event.pointerId)) {
+        elements.screenShell.releasePointerCapture(event.pointerId);
+      }
+      showTouchMarker(end, drag.localPointers.size > 0);
+      if (drag.localPointers.size) queueDragSnapshot(drag, true);
+      else requestDragEnd();
+      return;
+    }
     const start = state.pointerStart;
     if (!start || start.pointerId !== event.pointerId) {
       return;
@@ -962,12 +1051,6 @@
     }
     event.preventDefault();
     showTouchMarker(end);
-    if (start.mode === "drag") {
-      if (state.drag) state.drag.target = end;
-      requestDragEnd();
-      return;
-    }
-
     const distance = Math.hypot(
       event.clientX - start.clientX,
       event.clientY - start.clientY,
@@ -1001,11 +1084,11 @@
   });
 
   function cancelPointer(event) {
+    if (state.drag?.localPointers.has(event.pointerId)) {
+      requestDragEnd(true);
+      return;
+    }
     if (state.pointerStart && state.pointerStart.pointerId === event.pointerId) {
-      if (state.pointerStart.mode === "drag") {
-        requestDragEnd(true);
-        return;
-      }
       state.pointerStart = null;
       elements.touchMarker.dataset.visible = "false";
       scheduleNextFramePoll(0);

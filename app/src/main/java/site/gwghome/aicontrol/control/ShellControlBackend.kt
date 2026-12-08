@@ -32,6 +32,8 @@ class ShellControlBackend(
     override val isTextInputAvailable get() = isUiAvailable
     override val isGestureAvailable get() = isConnected
     override val isDragAvailable get() = isConnected
+    // Keep the API limit consistent with Android's accessibility gesture limit.
+    override val maxTouchPoints get() = if (isConnected) 10 else 0
     @Volatile override var dragInfo: DragInfo? = null
         private set
     private val observation = UiObservationController(handler) { if (isConnected) ui else null }
@@ -112,7 +114,7 @@ class ShellControlBackend(
 
     override fun swipe(from: PixelPoint, to: PixelPoint, durationMillis: Long) = enqueue { pending, done ->
         beginTouch(from)
-        moveTouch(to, durationMillis, pending) { accepted ->
+        moveTouch(listOf(DragPointer(0, to)), durationMillis, pending) { accepted ->
             val released = releaseTouch()
             done(inputOutcome(accepted && released))
         }
@@ -126,8 +128,7 @@ class ShellControlBackend(
             } else if (!command.screenIsCurrent()) {
                 done(rejected("stale_screen", "屏幕已变化，请重新观察"))
             } else {
-                val point = requireNotNull(command.point)
-                val accepted = beginTouch(point)
+                val accepted = beginTouch(command.pointers)
                 dragSession = DragSession(command.dragId, requireNotNull(command.frame), command.screenIsCurrent)
                 publishDrag()
                 handler.postDelayed(monitor, 500)
@@ -140,14 +141,14 @@ class ShellControlBackend(
             return@enqueue
         }
         if (command.phase == DragPhase.END) {
-            val ended = dragInfo?.copy(phase = "ended", expiresAtMillis = null)
+            val ended = dragInfo?.copy(phase = "ended", expiresAtMillis = null, pointers = emptyList())
             done(inputOutcome(releaseTouch(), ended))
         } else if (!active.screenIsCurrent() || command.frame != active.frame) {
             releaseTouch()
             done(rejected("stale_screen", "屏幕已变化，已松开"))
         } else {
             active.deadline = SystemClock.uptimeMillis() + command.durationMs + IDLE_TIMEOUT_MS
-            moveTouch(requireNotNull(command.point), command.durationMs, pending) { accepted ->
+            moveTouch(command.pointers, command.durationMs, pending) { accepted ->
                 publishDrag()
                 done(inputOutcome(accepted, dragInfo))
             }
@@ -166,25 +167,69 @@ class ShellControlBackend(
         else inputOutcome(true)
     }
 
-    private fun beginTouch(point: PixelPoint): Boolean {
-        touch = Touch(SystemClock.uptimeMillis(), point)
-        return sendTouch(MotionEvent.ACTION_DOWN, point)
+    private fun beginTouch(point: PixelPoint) = beginTouch(listOf(DragPointer(0, point)))
+
+    private fun beginTouch(pointers: List<DragPointer>): Boolean {
+        touch = Touch(SystemClock.uptimeMillis())
+        return updatePointers(pointers)
     }
 
-    private fun sendTouch(action: Int, point: PixelPoint): Boolean {
+    private fun sendTouch(action: Int): Boolean {
         val active = touch ?: return false
-        val event = MotionEvent.obtain(active.downAt, SystemClock.uptimeMillis(), action, point.x, point.y, 0)
-        event.source = InputDevice.SOURCE_TOUCHSCREEN
+        val pointers = active.pointers.values.toList()
+        if (pointers.isEmpty()) return false
+        val properties = pointers.map { pointer ->
+            MotionEvent.PointerProperties().apply {
+                id = pointer.nativeId
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        }.toTypedArray()
+        val coords = pointers.map { pointer ->
+            MotionEvent.PointerCoords().apply {
+                x = pointer.point.x
+                y = pointer.point.y
+                pressure = 1f
+                size = 1f
+            }
+        }.toTypedArray()
+        val event = MotionEvent.obtain(
+            active.downAt, SystemClock.uptimeMillis(), action, pointers.size, properties, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
         return try {
-            automation.injectInputEvent(event, false).also { active.point = point }
+            automation.injectInputEvent(event, false)
         } finally { event.recycle() }
     }
 
-    private fun moveTouch(target: PixelPoint, duration: Long, pending: Pending, done: (Boolean) -> Unit) {
+    private fun updatePointers(target: List<DragPointer>): Boolean {
         val active = requireNotNull(touch)
-        val from = active.point
-        val started = SystemClock.uptimeMillis()
         var accepted = true
+        for (id in active.pointers.keys.toList()) {
+            if (target.any { it.id == id }) continue
+            val index = active.pointers.keys.indexOf(id)
+            val action = if (active.pointers.size == 1) MotionEvent.ACTION_UP else
+                MotionEvent.ACTION_POINTER_UP or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            accepted = sendTouch(action) && accepted
+            active.pointers.remove(id)
+        }
+        for (pointer in target) {
+            if (pointer.id in active.pointers) continue
+            val nativeId = (0..31).first { candidate -> active.pointers.values.none { it.nativeId == candidate } }
+            if (active.pointers.isEmpty()) active.downAt = SystemClock.uptimeMillis()
+            active.pointers[pointer.id] = TouchPointer(nativeId, pointer.point)
+            val index = active.pointers.size - 1
+            val action = if (index == 0) MotionEvent.ACTION_DOWN else
+                MotionEvent.ACTION_POINTER_DOWN or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            accepted = sendTouch(action) && accepted
+        }
+        return accepted
+    }
+
+    private fun moveTouch(target: List<DragPointer>, duration: Long, pending: Pending, done: (Boolean) -> Unit) {
+        val active = requireNotNull(touch)
+        var accepted = updatePointers(target)
+        val from = active.pointers.mapValues { it.value.point }
+        val started = SystemClock.uptimeMillis()
         fun step() {
             if (pending.future.isCancelled || touch !== active) {
                 releaseTouch()
@@ -192,18 +237,22 @@ class ShellControlBackend(
                 return
             }
             val fraction = ((SystemClock.uptimeMillis() - started).toFloat() / duration).coerceIn(0f, 1f)
-            accepted = sendTouch(MotionEvent.ACTION_MOVE, PixelPoint(
-                from.x + (target.x - from.x) * fraction, from.y + (target.y - from.y) * fraction,
-            )) && accepted
+            for (pointer in target) {
+                val origin = from.getValue(pointer.id)
+                active.pointers.getValue(pointer.id).point = PixelPoint(
+                    origin.x + (pointer.point.x - origin.x) * fraction,
+                    origin.y + (pointer.point.y - origin.y) * fraction,
+                )
+            }
+            accepted = sendTouch(MotionEvent.ACTION_MOVE) && accepted
             if (fraction >= 1f) done(accepted) else handler.postDelayed({ step() }, 16)
         }
         step()
     }
 
     private fun releaseTouch(): Boolean {
-        val active = touch
         return try {
-            active == null || sendTouch(MotionEvent.ACTION_UP, active.point)
+            touch == null || updatePointers(emptyList())
         } finally {
             touch = null
             dragSession = null
@@ -215,8 +264,9 @@ class ShellControlBackend(
     private fun publishDrag() {
         val session = dragSession ?: return
         session.deadline = SystemClock.uptimeMillis() + IDLE_TIMEOUT_MS
-        dragInfo = DragInfo(session.id, "holding", session.frame, requireNotNull(touch).point,
-            System.currentTimeMillis() + IDLE_TIMEOUT_MS)
+        val pointers = requireNotNull(touch).pointers.map { (id, pointer) -> DragPointer(id, pointer.point) }
+        dragInfo = DragInfo(session.id, "holding", session.frame, pointers.first().point,
+            System.currentTimeMillis() + IDLE_TIMEOUT_MS, pointers)
     }
 
     private fun enqueue(
@@ -278,7 +328,8 @@ class ShellControlBackend(
         else "系统返回未确认，操作可能已经生效；请观察页面，不要直接重试",
         drag = drag,
     )
-    private class Touch(val downAt: Long, var point: PixelPoint)
+    private class Touch(var downAt: Long, val pointers: LinkedHashMap<Int, TouchPointer> = linkedMapOf())
+    private class TouchPointer(val nativeId: Int, var point: PixelPoint)
     private class DragSession(val id: String, val frame: FrameReference, val screenIsCurrent: () -> Boolean,
         var deadline: Long = SystemClock.uptimeMillis() + IDLE_TIMEOUT_MS)
     private class Pending(val future: ActionFuture<ActionOutcome>, val dragId: String?,

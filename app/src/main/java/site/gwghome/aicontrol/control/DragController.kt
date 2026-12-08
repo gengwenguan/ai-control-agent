@@ -3,7 +3,6 @@ package site.gwghome.aicontrol.control
 import android.annotation.TargetApi
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.graphics.Path
 import android.os.Handler
 import android.os.Build
 import android.os.SystemClock
@@ -12,10 +11,12 @@ import kotlin.math.roundToInt
 
 enum class DragPhase { START, MOVE, END }
 
+data class DragPointer(val id: Int, val point: PixelPoint)
+
 data class DragCommand(
     val dragId: String,
     val phase: DragPhase,
-    val point: PixelPoint? = null,
+    val pointers: List<DragPointer> = emptyList(),
     val frame: FrameReference? = null,
     val durationMs: Long = 200,
     val screenIsCurrent: () -> Boolean = { true },
@@ -27,11 +28,13 @@ data class DragInfo(
     val frame: FrameReference,
     val point: PixelPoint,
     val expiresAtMillis: Long?,
+    val pointers: List<DragPointer>,
+    val remainingTouchStarts: Int? = null,
 )
 
 /**
- * Each continuation completes a segment without lifting the pointer. Only END
- * sends the final pointer-up. Called on the same main-thread queue as other actions.
+ * Each segment continues all retained pointers. Removed pointers lift, new ones
+ * press, and END releases all. Called on the same queue as other actions.
  */
 @TargetApi(Build.VERSION_CODES.O)
 class DragController(
@@ -88,10 +91,7 @@ class DragController(
                 return
             }
             val frame = requireNotNull(command.frame)
-            val point = roundedPoint(requireNotNull(command.point))
-            val path = stationaryPath(point)
-            val stroke = GestureDescription.StrokeDescription(path, 0, CONTACT_DURATION_MS, true)
-            active = Session(command.dragId, frame, point, stroke, command.screenIsCurrent)
+            active = Session(command.dragId, frame, command.pointers.map(::roundedPointer), command.screenIsCurrent)
             session = active
             handler.postDelayed(monitor, MONITOR_INTERVAL_MS)
         } else {
@@ -117,10 +117,17 @@ class DragController(
             }
         }
 
-        val target = if (command.phase == DragPhase.MOVE) roundedPoint(requireNotNull(command.point)) else active.point
+        val target = if (command.phase == DragPhase.END) emptyList() else command.pointers.map(::roundedPointer)
         val duration = if (command.phase == DragPhase.MOVE) command.durationMs else CONTACT_DURATION_MS
         val ending = command.phase == DragPhase.END
-        if (command.phase == DragPhase.MOVE && target == active.point) {
+        if (command.phase == DragPhase.MOVE &&
+            DragGesture.touchStarts(active.pointers, target, active.touchStarts) > GestureDescription.getMaxStrokeCount()) {
+            // MotionEventInjector retains the IDs of lifted strokes until all
+            // pointers lift. Reject before dispatch so retained touches stay down.
+            complete(rejected("touch_limit_reached", "本次连续操作的按下次数已达上限，请全部松开后重试", active))
+            return
+        }
+        if (command.phase == DragPhase.MOVE && target.associateBy { it.id } == active.pointers.associateBy { it.id }) {
             // Android 9 rejects a stationary continuation because it generates no
             // MotionEvents. Keep the original stroke and renew the lease locally.
             active.executing = true
@@ -135,14 +142,31 @@ class DragController(
             }, duration)
             return
         }
-        val stroke = if (command.phase == DragPhase.START) {
-            active.stroke
-        } else {
-            val path = stationaryPath(active.point).apply {
-                if (target != active.point) lineTo(target.x, target.y)
+        if (command.phase == DragPhase.MOVE && DragGesture.requiresReleaseBeforeAdd(active.pointers, target)) {
+            // Android 9 uses the stroke's array index for POINTER_DOWN. Finish
+            // removals first so ended strokes cannot shift newly added indices.
+            // This also keeps every gesture within getMaxStrokeCount().
+            val retained = active.pointers.filter { old -> target.any { it.id == old.id } }
+            dispatchSegment(service, active, retained, CONTACT_DURATION_MS, false) { result ->
+                if (result.code == ActionResultCode.COMPLETED) {
+                    dispatchSegment(service, active, target, duration, false, complete)
+                } else complete(result)
             }
-            active.stroke.continueStroke(path, 0, duration, !ending)
+        } else {
+            dispatchSegment(service, active, target, duration, ending, complete)
         }
+    }
+
+    private fun dispatchSegment(
+        service: ControlAccessibilityService,
+        active: Session,
+        target: List<DragPointer>,
+        duration: Long,
+        ending: Boolean,
+        complete: (ActionOutcome) -> Unit,
+    ) {
+        val segment = DragGesture.segment(active.pointers, active.strokes, target, duration)
+        val strokes = segment.continuing
         active.executing = true
         publish(active, if (ending) "ending" else "moving", duration)
 
@@ -154,8 +178,11 @@ class DragController(
             handler.removeCallbacks(watchdog)
             active.executing = false
             if (code == ActionResultCode.COMPLETED) {
-                active.point = target
-                active.stroke = stroke
+                active.touchStarts = DragGesture.touchStarts(
+                    active.pointers.filter { it.id in active.strokes }, target, active.touchStarts)
+                active.pointers = target
+                active.point = target.firstOrNull()?.point ?: active.point
+                active.strokes = strokes
                 active.idleDeadline = SystemClock.uptimeMillis() + IDLE_TIMEOUT_MS
                 publish(active, if (ending) "ended" else "holding")
                 val resultInfo = info
@@ -164,9 +191,10 @@ class DragController(
             } else if (error == "gesture_timeout") {
                 // Dispatch a final continuation as soon as the queue is released.
                 // Ignore any late callback from the timed-out segment.
-                active.point = target
-                active.stroke = stroke
-                if (ending) reset() else requestRelease(error)
+                active.pointers = target
+                active.point = target.firstOrNull()?.point ?: active.point
+                active.strokes = strokes
+                if (ending || strokes.isEmpty()) reset() else requestRelease(error)
                 complete(ActionOutcome(code, "等待手势回调超时，正在清理触点", error))
             } else {
                 // Android cancels the touch stream when it rejects/cancels a continuation.
@@ -175,7 +203,7 @@ class DragController(
             }
         }
         watchdog = Runnable { finish(ActionResultCode.UNAVAILABLE, "gesture_timeout") }
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val gesture = segment.gesture
         val accepted = try {
             service.dispatchGesture(
                 gesture,
@@ -204,29 +232,32 @@ class DragController(
         info = DragInfo(
             active.dragId, phase, active.frame, active.point,
             if (phase == "ended") null else System.currentTimeMillis() + durationMs + IDLE_TIMEOUT_MS,
+            active.pointers,
+            GestureDescription.getMaxStrokeCount() - active.touchStarts,
         )
     }
 
     private fun rejected(code: String, detail: String, active: Session? = null) =
         ActionOutcome(ActionResultCode.REJECTED, detail, code, if (active != null) info else null)
 
-    private fun stationaryPath(point: PixelPoint) = Path().apply { moveTo(point.x, point.y) }
-
     // Android rounds generated touch coordinates to physical pixels. Matching that
     // here avoids empty movements and guarantees exact continuation endpoints.
-    private fun roundedPoint(point: PixelPoint) =
-        PixelPoint(point.x.roundToInt().toFloat(), point.y.roundToInt().toFloat())
+    private fun roundedPointer(pointer: DragPointer) = pointer.copy(point =
+        PixelPoint(pointer.point.x.roundToInt().toFloat(), pointer.point.y.roundToInt().toFloat()))
 
     private class Session(
         val dragId: String,
         val frame: FrameReference,
-        var point: PixelPoint,
-        var stroke: GestureDescription.StrokeDescription,
+        var pointers: List<DragPointer>,
         val screenIsCurrent: () -> Boolean,
         var idleDeadline: Long = 0,
         var executing: Boolean = false,
         var releaseReason: String? = null,
-    )
+    ) {
+        var point = pointers.first().point
+        var strokes = linkedMapOf<Int, GestureDescription.StrokeDescription>()
+        var touchStarts = 0
+    }
 
     companion object {
         const val IDLE_TIMEOUT_MS = 30_000L

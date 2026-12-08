@@ -65,6 +65,11 @@ object AccessibilityBridge : ControlBackend {
     override val isDragAvailable: Boolean
         get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isGestureAvailable
 
+    override val maxTouchPoints: Int
+        get() = if (isDragAvailable) android.accessibilityservice.GestureDescription.getMaxStrokeCount() else 0
+
+    override val maxTouchStarts: Int get() = maxTouchPoints
+
     override val isUnlockAvailable: Boolean
         get() = isGestureAvailable && isUiAvailable
 
