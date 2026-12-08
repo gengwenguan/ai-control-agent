@@ -211,7 +211,6 @@ h3 { font-size: 14px; margin: 20px 0 8px; }
   .topbar { position: absolute; top: 0; left: 0; z-index: 1; }
   .workspace { height: 100%; flex-direction: row; }
   .device-controls { width: calc(68px + env(safe-area-inset-right)); min-height: 0; flex-direction: column; padding: env(safe-area-inset-top) 4px env(safe-area-inset-bottom); }
-  .viewer { padding-left: env(safe-area-inset-left); }
   .tool-button { width: 56px; height: 48px; flex-shrink: 0; }
   .tv-controls { position: absolute; bottom: 4px; left: 4px; }
   body:not(.focus-mode) .drag-feedback { width: 52px; flex-direction: column; gap: 0; }

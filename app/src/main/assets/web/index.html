@@ -93,6 +93,11 @@
           </select>
         </div>
         <p class="hint" id="videoStatus" role="status">截图模式；视频需要 HTTPS、浏览器解码支持和手机录屏授权。</p>
+        <div class="setting-row">
+          <label for="audioToggle">播放声音</label>
+          <button id="audioToggle" class="secondary-button" type="button" aria-pressed="false" aria-describedby="audioStatus" disabled>开启声音</button>
+        </div>
+        <p class="hint" id="audioStatus" role="status">视频模式默认开启声音；浏览器限制自动播放时，点击开启声音。</p>
         <div class="gesture-controls setting-row" aria-label="滑动控制方式">
           <label for="swipeMode">滑动方式</label>
           <select id="swipeMode" aria-describedby="swipeHelp">
@@ -121,7 +126,7 @@
           <button id="unlockPhone" class="secondary-button" type="button" disabled>唤醒并回到主屏幕</button>
           <button id="browserFullscreen" class="secondary-button" type="button">浏览器全屏</button>
         </div>
-        <p id="fullscreenHint" class="hint">专注可扩大网页内的画面；浏览器全屏支持因浏览器而异。</p>
+        <p id="fullscreenHint" class="hint">手机横屏自动进入专注模式，等比放大画面；浏览器全屏支持因浏览器而异。</p>
         <section id="tvNodes" class="tv-nodes" aria-label="电视页面控件" hidden>
           <h3>电视页面控件</h3>
           <p id="focusedNode" role="status">正在读取焦点</p>
@@ -157,7 +162,7 @@
         <h3>操作画面</h3>
         <p id="swipeHelp" class="hint">按住鼠标或手指移动，松开结束；30 秒未操作会自动松开。</p>
         <h3>专注与恢复</h3>
-        <p>底部“专注”扩展画面。右上角“显示控制”随时恢复工具栏。手机息屏或锁屏时，点按画面可唤醒并进入主屏；亮屏解锁后恢复正常点击。</p>
+        <p>手机横屏自动进入专注模式，画面按原比例占用可视区域；竖屏画面在横屏网页中仍会保留两侧空白。右上角“显示控制”可随时恢复工具栏；回到竖屏时自动恢复进入横屏前的常规布局，手动开启的专注模式会保留。手机息屏或锁屏时，点按画面可唤醒并进入主屏；亮屏解锁后恢复正常点击。</p>
         <h3>权限与连接</h3>
         <p>控制授权和录屏授权需在被控设备确认。视频不可用时可继续使用已授权的截图路径。</p>
         <p>连接异常时先检查被控设备服务；恢复后观察最新画面再操作。唤醒不能绕过系统安全锁屏。</p>

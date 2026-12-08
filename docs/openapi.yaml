@@ -366,6 +366,51 @@ paths:
           $ref: "#/components/responses/Problem"
         "503":
           $ref: "#/components/responses/Problem"
+  /api/v1/screen/audio:
+    get:
+      operationId: subscribePlaybackAudio
+      summary: Phone application playback audio over same-origin WSS.
+      description: |
+        Requires an Android 10+ phone, RECORD_AUDIO permission, an active
+        MediaProjection session and an Opus encoder. Check status.audio.available
+        and status.audio.reason. HTTPS and Origin rules are identical to video;
+        they are not caller authentication. This captures application playback,
+        never the microphone. Only MEDIA, GAME and UNKNOWN usages in the same
+        user profile are eligible, subject to the playback application's capture
+        policy. Calls and applications disallowing capture are excluded. A live
+        connection carrying silent packets does not prove audible playback.
+        Up to 8 listeners share one encoder; each has a queue of 3 packets.
+        Encoding stops when the last listener leaves or projection is revoked.
+        Each binary message is uint32 big-endian JSON-header byte length,
+        UTF-8 JSON header, followed by one raw Opus packet (no Ogg container).
+        Header: type=audio, version=1, instanceId, generation, sequence,
+        timestampUs, codec=opus, sampleRate=48000, channels=2. generation,
+        sequence and timestampUs are decimal strings. AudioRecord's monotonic
+        frame timestamp determines timestampUs; until available, read completion
+        minus PCM duration is used. It shares the clock used by screen video.
+        Target PCM input is 20 ms, stereo, Opus 96 kbps. WebCodecs AudioDecoder
+        uses codec=opus, sampleRate=48000, numberOfChannels=2, no description,
+        and key EncodedAudioChunks. Reconfigure when generation changes.
+        Send ping every 2 seconds and cumulative ack:<sequence> after scheduling
+        or discarding decoded audio. At most 3 packets remain unacknowledged;
+        3 seconds without an ACK closes the connection. Packets older than
+        250 ms are discarded before sending; overflow keeps the latest packets.
+        Opus may resume after dropped packets without an IDR request.
+        The Web viewer enables audio by default in video mode. It subscribes
+        after Web Audio can play; if autoplay is blocked, click Enable audio.
+        Video PTS guides PCM scheduling, with bounded pending playback.
+        Hiding/leaving the page, stopping video or losing projection stops audio.
+        Audio failures do not stop video or control. This is not a guarantee of
+        physical audio/video synchronization or speaker output latency.
+      responses:
+        "101":
+          description: WebSocket Upgrade; raw Opus packets follow.
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
   /api/v1/screen/latest:
     get:
       operationId: getLatestFrame
@@ -1361,6 +1406,39 @@ components:
             maxDimension:
               type: integer
               enum: [1280]
+        audio:
+          type: object
+          description: Optional phone APK application playback audio state; absent on standalone TV Shell.
+          properties:
+            available:
+              type: boolean
+            reason:
+              type: string
+              nullable: true
+            active:
+              type: boolean
+            subscribers:
+              type: integer
+              minimum: 0
+              maximum: 8
+            url:
+              type: string
+              enum: [/api/v1/screen/audio]
+            transport:
+              type: string
+              enum: [wss]
+            source:
+              type: string
+              enum: [playback]
+            codec:
+              type: string
+              enum: [opus]
+            sampleRate:
+              type: integer
+              enum: [48000]
+            channels:
+              type: integer
+              enum: [2]
         deviceState:
           $ref: "#/components/schemas/DeviceState"
         authenticationRequired:
@@ -1494,6 +1572,9 @@ components:
         screenVideo:
           type: boolean
           description: Phone recording session is available for WSS video; optional on standalone TV Shell.
+        playbackAudio:
+          type: boolean
+          description: Phone playback permissions, recording session and Opus encoder are available; optional on standalone TV Shell.
         coordinateGestures:
           type: boolean
           description: Capture and gestures are active (accessibility API 24+ or shell API 22+).

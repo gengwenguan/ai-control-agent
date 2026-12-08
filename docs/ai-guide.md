@@ -59,6 +59,7 @@ GET /api/v1/status
 | `uiAvailable` | 页面控件读取和条件等待依赖读取窗口的能力 |
 | `capabilities.screenCapture` | 当前是否至少有一个截图后端可用 |
 | `video.available` / `video.active` | 手机录屏授权可用于视频 / 当前有观看订阅；编码和浏览器解码能力在接入时验证 |
+| `audio.available` / `audio.reason` / `audio.active` | Android 10+ 手机播放声音采集可用性、不可用原因与当前订阅状态；不表示应用一定允许捕获或当前声音非静音 |
 | `capabilities.coordinateGestures` | API 24+，坐标点击和滑动需要可用截图后端及无障碍手势能力 |
 | `dragAvailable` | API 26+，按住、分段移动和松开依赖持续手势能力 |
 | `capabilities.maxTouchPoints` | 持续拖动的触点上限；当前为 10，后端不可用时为 0 |
@@ -92,6 +93,12 @@ WSS 不可用或旧服务未宣告时使用 HTTP 状态校时。来源与误差�
 没有校准或对应采样时间戳时显示“—”，不能用 UTC `capturedAt` 替代。
 断连、切换、隐藏、重启或无新帧时清除旧统计；码率包含收到后丢弃的视频帧，
 FPS 只计实际绘制，目标 700 kbps 与接收码率可能不同。
+Android 10+ 手机另支持 `/api/v1/screen/audio` 同源 WSS 的原始 Opus 包，复用录屏会话，
+还需用户授予 RECORD_AUDIO。网页视频模式默认开启声音；浏览器限制自动播放时，
+点击“开启声音”后才订阅采集；
+不采麦克风，不支持通话或禁止捕获的应用。静音/隐藏/退出/停止录屏取消订阅，
+音频错误不影响视频和动作。原始包格式与确认规则见 [OpenAPI](openapi.yaml)。
+
 HTTP、不支持解码的浏览器与 TV 继续使用截图。视频使用 HTTPS 9443 上的同源 WSS 与 H.264，
 需要 MediaProjection 录屏授权和 WebCodecs 解码支持。短暂断连或无画面时最多自动恢复 3 次，
 失败后明确回到截图；授权停止或解码不支持则直接回退。

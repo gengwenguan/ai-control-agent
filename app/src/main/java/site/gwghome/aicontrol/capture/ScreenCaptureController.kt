@@ -12,6 +12,7 @@ import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
+import android.os.Build
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
@@ -37,6 +38,9 @@ class ScreenCaptureController(
         onKeyFrame = { handler.post { runCatching { videoEncoder?.requestKeyFrame() } } },
     )
     private var videoEncoder: ScreenVideoEncoder? = null
+    val audio = AudioStream(onActivity = { handler.post(::updateCaptureActivity) })
+    private var audioEncoder: PlaybackAudioEncoder? = null
+    private var audioGeneration = 0L
     private var videoGeneration = 0L
     private var texturePending = false
     private var lastVideoJpegAt = 0L
@@ -75,6 +79,7 @@ class ScreenCaptureController(
             if (released.compareAndSet(false, true)) {
                 demand.close()
                 video.close()
+                audio.close()
                 handler.post {
                     releaseResources(stopProjection = false)
                     onProjectionStopped()
@@ -126,6 +131,7 @@ class ScreenCaptureController(
         }
         demand.close()
         video.close()
+        audio.close()
         handler.post {
             releaseResources(stopProjection = true)
             thread.quitSafely()
@@ -158,6 +164,7 @@ class ScreenCaptureController(
 
     private fun updateCaptureActivity() {
         if (released.get()) return
+        updateAudioActivity()
         if (virtualDisplay == null) return
         if (video.active) {
             if (videoEncoder == null) {
@@ -198,6 +205,25 @@ class ScreenCaptureController(
                 imageReader?.acquireLatestImage()?.close()
                 virtualDisplay?.surface = imageReader?.surface
                 outputPaused = false
+            }
+        }
+    }
+
+    private fun updateAudioActivity() {
+        if (Build.VERSION.SDK_INT < 29) return
+        if (!audio.active) {
+            audioEncoder?.close()
+            audioEncoder = null
+        } else if (audioEncoder == null) {
+            val generation = ++audioGeneration
+            audioEncoder = PlaybackAudioEncoder(mediaProjection, generation, audio::publish) { error ->
+                handler.post {
+                    if (!released.get() && generation == audioGeneration) {
+                        Log.w("ScreenCapture", "Playback audio unavailable", error)
+                        audio.fail("播放声音采集失败：${error.message}")
+                        updateAudioActivity()
+                    }
+                }
             }
         }
     }
@@ -375,6 +401,8 @@ class ScreenCaptureController(
     }
 
     private fun releaseResources(stopProjection: Boolean) {
+        audioEncoder?.close()
+        audioEncoder = null
         handler.removeCallbacks(renderVideo)
         virtualDisplay?.surface = null
         videoEncoder?.close()

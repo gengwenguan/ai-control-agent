@@ -6,6 +6,8 @@
 同一 APK 支持普通无障碍和独立 Shell 两种后端，必须按当前后端选择操作方式。
 本版 H.264/WSS 视频只支持手机的 MediaProjection 录屏路径；
 电视继续使用原有按需截图，Web 不启用视频选项。
+本版播放声音 WSS 也仅支持 Android 10+ 手机的录屏路径；TV APK 与独立 TV Shell
+均不启用该入口，不能用电视截图授权代替手机音频与录屏授权。
 画面左上角的半透明指标显示实际绘制 FPS 和近 3 秒接收媒体码率，
 不拦截画面操作，专注模式仍可见。端到端延时需要 APK 的可选
 单调时钟校准与帧 `sampledAtMonotonicUs`；APK 优先使用宣告 `clockSync:true`

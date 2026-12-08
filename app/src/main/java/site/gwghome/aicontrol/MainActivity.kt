@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     private var notificationButton: Button? = null
     private var serviceStatus: TextView? = null
     private var captureStatus: TextView? = null
+    private var audioStatus: TextView? = null
     private var startButton: Button? = null
     private var lanAccessText: TextView? = null
     private var copyLanButton: Button? = null
@@ -317,6 +318,11 @@ class MainActivity : Activity() {
         val capture = feature(R.string.setup_capture_title, R.string.setup_capture_help)
         captureStatus = ui.text("", 13f, NativeUi.GREEN).also { capture.addView(it, ui.params(10)) }
         capture.addView(ui.button(getString(R.string.button_start_capture)) { requestScreenCapture() }, ui.params(12))
+        if (Build.VERSION.SDK_INT >= 29) {
+            audioStatus = ui.text("", 13f, NativeUi.GREEN).also { capture.addView(it, ui.params(10)) }
+            capture.addView(ui.text("可将应用播放的声音传到 HTTPS 远控页面；不采集麦克风。播放应用需允许系统捕获。", 12f), ui.params(8))
+            capture.addView(ui.button("授权播放声音采集") { requestPlaybackAudio() }, ui.params(8))
+        }
 
         val domain = feature(R.string.certificate_title, R.string.certificate_help)
         val initial = certificates.settings
@@ -456,6 +462,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun requestPlaybackAudio() {
+        if (Build.VERSION.SDK_INT < 29) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_PLAYBACK_AUDIO)
+        } else if (RemoteControlService.captureStatus?.mediaProjectionActive != true) {
+            requestScreenCapture()
+        } else Toast.makeText(this, "已授权，可在远控网页的视频模式中开启声音", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_PLAYBACK_AUDIO &&
+            grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) requestPlaybackAudio()
+    }
+
     private fun showUnavailable(message: String) {
         AlertDialog.Builder(this).setMessage(message).setPositiveButton(android.R.string.ok, null).show()
     }
@@ -510,6 +531,15 @@ class MainActivity : Activity() {
     }
 
     private fun updateStatus() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            audioStatus?.updateText(if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                if (RemoteControlService.captureStatus?.mediaProjectionActive == true)
+                    "播放声音权限与屏幕捕获已授权"
+                else "播放声音权限已授权；还需屏幕捕获授权"
+            }
+                else "播放声音权限未授权")
+        }
         updateCertificateStatus()
         val connected = AccessibilityBridge.isConnected
         val running = RemoteControlService.isRunning
@@ -705,6 +735,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQUEST_SCREEN_CAPTURE = 1001
+        const val REQUEST_PLAYBACK_AUDIO = 1002
         const val STATUS_REFRESH_MILLIS = 1_000L
         const val STATE_OPTIONAL_EXPANDED = "optional_expanded"
     }

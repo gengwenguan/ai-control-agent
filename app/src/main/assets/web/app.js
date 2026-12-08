@@ -41,6 +41,8 @@
     screenVideo: document.querySelector("#screenVideo"),
     screenMode: document.querySelector("#screenMode"),
     videoStatus: document.querySelector("#videoStatus"),
+    audioToggle: document.querySelector("#audioToggle"),
+    audioStatus: document.querySelector("#audioStatus"),
     screenEmpty: document.querySelector("#screenEmpty"),
     touchMarker: document.querySelector("#touchMarker"),
     swipeMode: document.querySelector("#swipeMode"),
@@ -83,6 +85,12 @@
     videoRetryCount: 0,
     videoRetryTimer: null,
     videoAvailable: false,
+    audioAvailable: false,
+    audioReason: "",
+    audioError: "",
+    audioEnabled: true,
+    audioContext: null,
+    audio: null,
     objectUrl: null,
     pointerStart: null,
     framePollPromise: null,
@@ -129,6 +137,8 @@
     layoutBusy: false,
     panelTrigger: null,
     focusMode: false,
+    mobileLandscape: false,
+    orientationFocus: false,
   };
 
   function loadSwipeMode() {
@@ -536,8 +546,9 @@
     });
   }
 
-  function setFocusMode(enabled) {
+  function setFocusMode(enabled, automatic = false) {
     state.focusMode = enabled;
+    state.orientationFocus = enabled && automatic;
     document.body.classList.toggle("focus-mode", enabled);
     elements.restoreControls.hidden = !enabled;
     if (!enabled && document.fullscreenElement) {
@@ -618,6 +629,15 @@
       state.unlockAvailable = !state.isTv && Boolean(status.capabilities?.unlockToHome);
       state.videoAvailable = !state.isTv && Boolean(status.video?.available) &&
         window.isSecureContext && location.protocol === "https:" && typeof VideoDecoder === "function";
+      const audioWasAvailable = state.audioAvailable;
+      state.audioAvailable = Boolean(status.audio?.available) && window.isSecureContext &&
+        location.protocol === "https:" && typeof AudioDecoder === "function" && typeof AudioContext === "function";
+      state.audioReason = status.audio?.reason ||
+        (location.protocol !== "https:" ? "声音需要通过 HTTPS 地址打开"
+          : typeof AudioDecoder !== "function" || typeof AudioContext !== "function" ? "当前浏览器不支持音频播放" : "");
+      if (!state.audioAvailable && state.audio) stopAudio();
+      if (state.audioAvailable && !audioWasAvailable) startAudio();
+      renderAudioStatus();
       elements.screenMode.querySelector('[value="video"]').disabled = !state.videoAvailable;
       if (state.autoVideoPending && state.preferredScreenMode === "video" && state.videoAvailable &&
           !state.drag && !state.pointerStart && !state.layoutBusy && !state.unlockBusy) setScreenMode("video");
@@ -1771,6 +1791,12 @@
   function resizeViewport() {
     requestDragEnd(true);
     clearLocalPointer();
+    const landscape = window.matchMedia("(orientation: landscape) and (pointer: coarse)").matches;
+    if (landscape !== state.mobileLandscape) {
+      state.mobileLandscape = landscape;
+      if (landscape && !state.focusMode) setFocusMode(true, true);
+      else if (!landscape && state.orientationFocus) setFocusMode(false);
+    }
     document.documentElement.style.setProperty("--viewport-height", `${window.visualViewport?.height || window.innerHeight}px`);
     fitScreen();
   }
@@ -1867,6 +1893,7 @@
   }
 
   function stopVideo() {
+    stopAudio();
     window.clearTimeout(state.videoRetryTimer);
     state.videoRetryTimer = null;
     const video = state.video;
@@ -1951,6 +1978,7 @@
       waitingForKey: true, metadata: new Map(), latest: null, animation: 0,
       acknowledged: 0, lastFrame: performance.now(), stableSince: 0, clockOffset: null};
     state.video = video;
+    startAudio();
     video.heartbeat = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send("ping");
     }, 2000);
@@ -2087,6 +2115,7 @@
       const now = performance.now();
       if (!video.stableSince || now - video.lastFrame > VIDEO_STALE_MS) video.stableSince = now;
       video.lastFrame = now;
+      video.lastTimestampUs = Number(meta.timestampUs);
       if (now - video.stableSince >= VIDEO_STABLE_MS) state.videoRetryCount = 0;
       elements.frameLatencyStatus.textContent = `${Math.round(now - meta.receivedAt)} ms`;
       recordDisplayedFrame(now, meta.timestampUs);
@@ -2098,6 +2127,184 @@
       frame.close();
     }
   }
+
+  function audioWaitingForPlayback() {
+    return state.audioEnabled && state.video && (!state.audio || state.audioContext?.state !== "running");
+  }
+
+  function renderAudioStatus() {
+    const waiting = audioWaitingForPlayback();
+    const enabled = state.audioEnabled && !waiting && state.audioAvailable && state.screenMode === "video";
+    elements.audioToggle.disabled = !state.audioAvailable || state.screenMode !== "video";
+    elements.audioToggle.setAttribute("aria-pressed", String(enabled));
+    elements.audioToggle.textContent = enabled ? "静音" : "开启声音";
+    if (!state.audio || waiting) {
+      elements.audioStatus.textContent = state.audioReason || state.audioError || (state.screenMode !== "video"
+        ? "声音在视频模式播放" : waiting
+          ? "浏览器需要确认播放，请点击开启声音" : state.audioEnabled
+          ? "声音等待视频恢复…" : "已静音；只采集应用允许捕获的播放声音");
+    }
+  }
+
+  function stopAudio() {
+    const audio = state.audio;
+    state.audio = null;
+    if (audio) {
+      clearInterval(audio.heartbeat);
+      clearInterval(audio.watchdog);
+      audio.socket.close();
+      if (audio.decoder?.state !== "closed") audio.decoder?.close();
+      audio.sources.forEach((source) => { source.onended = null; source.stop(); source.disconnect(); });
+      audio.sources.clear();
+    }
+    if (!state.audioEnabled && state.audioContext) {
+      const context = state.audioContext;
+      state.audioContext = null;
+      void context.close();
+    }
+    renderAudioStatus();
+  }
+
+  function audioFailure(message) {
+    state.audioEnabled = false;
+    state.audioError = message;
+    stopAudio();
+  }
+
+  function acknowledgeAudio(audio, sequence) {
+    if (state.audio === audio && audio.socket.readyState === WebSocket.OPEN && sequence > audio.acknowledged) {
+      audio.socket.send(`ack:${sequence}`);
+      audio.acknowledged = sequence;
+    }
+  }
+
+  function playAudio(audio, data) {
+    // Audio output is ordered; decoder timestamps can round by a microsecond.
+    const meta = audio.metadata.shift();
+    try {
+      if (state.audio !== audio || !meta) return;
+      const context = state.audioContext;
+      const video = state.video;
+      if (document.hidden || context?.state !== "running" || !video?.lastTimestampUs) return;
+      const now = performance.now();
+      if (now - meta.receivedAt > 250 || now - video.lastFrame > VIDEO_STALE_MS) return;
+      const displayAt = video.lastFrame + (meta.timestamp - video.lastTimestampUs) / 1000;
+      if (now - displayAt > 250) return;
+      // Align with the latest displayed video PTS, then schedule consecutive PCM blocks.
+      const target = context.currentTime + Math.max(0.015, (displayAt - now) / 1000);
+      const start = Math.max(target, audio.nextTime);
+      if (start - context.currentTime > 0.25 || audio.sources.size >= 16) return;
+      const buffer = context.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
+      for (let channel = 0; channel < data.numberOfChannels; channel++) {
+        data.copyTo(buffer.getChannelData(channel), {planeIndex: channel, format: "f32-planar"});
+      }
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      audio.sources.add(source);
+      source.onended = () => { audio.sources.delete(source); source.disconnect(); };
+      source.start(start);
+      audio.nextTime = start + buffer.duration;
+      elements.audioStatus.textContent = "声音已开启 · Opus；无声时请检查手机播放音量及应用捕获限制";
+    } catch (error) {
+      if (state.audio === audio) audioFailure(`声音播放失败：${error.message}`);
+    } finally {
+      data.close();
+      if (meta) acknowledgeAudio(audio, meta.sequence);
+    }
+  }
+
+  function startAudio() {
+    if (!state.audioEnabled || !state.audioAvailable || !state.video || document.hidden) return;
+    try {
+      const context = state.audioContext ||= new AudioContext({latencyHint: "interactive", sampleRate: 48000});
+      if (context.state !== "running") {
+        // Without a gesture the browser can leave resume() pending until playback is allowed.
+        renderAudioStatus();
+        void context.resume().then(() => {
+          if (state.audioContext === context && context.state === "running") startAudio();
+        }, renderAudioStatus);
+        return;
+      }
+      if (!state.audio) connectAudio();
+      else renderAudioStatus();
+    } catch (error) {
+      audioFailure(`浏览器无法开启声音：${error.message}`);
+    }
+  }
+
+  function connectAudio() {
+    const socket = new WebSocket(`wss://${location.host}/api/v1/screen/audio`);
+    socket.binaryType = "arraybuffer";
+    const audio = {socket, decoder: null, generation: null, configuring: false, sources: new Set(),
+      metadata: [], acknowledged: 0, nextTime: 0, lastPacket: performance.now()};
+    state.audio = audio;
+    renderAudioStatus();
+    elements.audioStatus.textContent = "声音连接中…";
+    audio.heartbeat = setInterval(() => { if (socket.readyState === WebSocket.OPEN) socket.send("ping"); }, 2000);
+    audio.watchdog = setInterval(() => {
+      if (state.audio === audio && performance.now() - audio.lastPacket > 4000) audioFailure("声音传输已停止，请重新开启声音");
+    }, 500);
+    socket.onerror = () => { if (state.audio === audio) audioFailure("声音连接失败，请检查手机授权后重新开启"); };
+    socket.onclose = () => { if (state.audio === audio) audioFailure("声音连接已断开，可重新开启"); };
+    socket.onmessage = async (event) => {
+      if (state.audio !== audio) return;
+      try {
+        const packet = event.data;
+        if (!(packet instanceof ArrayBuffer) || packet.byteLength < 5) throw new Error("声音数据格式错误");
+        const length = new DataView(packet).getUint32(0);
+        if (length > 4096 || length + 4 >= packet.byteLength) throw new Error("声音帧头错误");
+        const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(packet, 4, length)));
+        const sequence = Number(meta.sequence), timestamp = Number(meta.timestampUs);
+        if (meta.type !== "audio" || meta.version !== 1 || meta.codec !== "opus" ||
+            meta.sampleRate !== 48000 || meta.channels !== 2 ||
+            !Number.isSafeInteger(sequence) || sequence <= 0 || !Number.isSafeInteger(timestamp) || timestamp < 0) {
+          throw new Error("声音协议不支持");
+        }
+        observeInstance(meta.instanceId);
+        if (state.audio !== audio) return;
+        audio.lastPacket = performance.now();
+        if (meta.generation !== audio.generation) {
+          audio.generation = meta.generation;
+          audio.configuring = true;
+          audio.metadata.length = 0;
+          if (audio.decoder?.state !== "closed") audio.decoder?.close();
+          acknowledgeAudio(audio, sequence);
+          const support = await AudioDecoder.isConfigSupported({codec: "opus", sampleRate: 48000, numberOfChannels: 2});
+          if (state.audio !== audio) return;
+          if (!support.supported) throw new Error("浏览器不支持 Opus 解码");
+          audio.decoder = new AudioDecoder({
+            error: (error) => { if (state.audio === audio) audioFailure(`声音解码失败：${error.message}`); },
+            output: (data) => playAudio(audio, data),
+          });
+          audio.decoder.configure(support.config);
+          audio.configuring = false;
+          return;
+        }
+        if (audio.configuring || audio.decoder.decodeQueueSize >= 8 || audio.metadata.length >= 8) {
+          acknowledgeAudio(audio, sequence);
+          return;
+        }
+        audio.metadata.push({timestamp, sequence, receivedAt: performance.now()});
+        audio.decoder.decode(new EncodedAudioChunk({type: "key", timestamp,
+          data: new Uint8Array(packet, 4 + length)}));
+      } catch (error) {
+        if (state.audio === audio) audioFailure(error.message);
+      }
+    };
+  }
+
+  elements.audioToggle.addEventListener("click", () => {
+    state.audioError = "";
+    if (state.audioEnabled && !audioWaitingForPlayback()) {
+      state.audioEnabled = false;
+      stopAudio();
+      return;
+    }
+    state.audioEnabled = true;
+    startAudio();
+    renderAudioStatus();
+  });
 
   function showModeNotice(message, error = false, durationMs = 2500) {
     window.clearTimeout(state.modeNoticeTimer);

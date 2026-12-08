@@ -52,6 +52,7 @@ class RemoteControlService : Service() {
             },
             httpsStatus = { certificates?.publicStatus() },
             videoStream = { captureController?.video },
+            audioStream = { captureController?.audio },
         ).also {
             it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
         }

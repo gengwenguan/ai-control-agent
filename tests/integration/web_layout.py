@@ -144,6 +144,10 @@ class WebLayoutTest(unittest.TestCase):
                   Math.abs(document.querySelector('#screenShell').offsetHeight -
                     Math.min(document.querySelector('#screenStage').clientHeight,
                       document.querySelector('#screenStage').clientWidth / .45)) < 1""")
+                # This matrix verifies the expanded tools; automatic mobile
+                # landscape focus is covered by the video landscape matrix.
+                if self.page.locator("#restoreControls").is_visible():
+                    self.page.locator("#restoreControls").click()
                 geometry = self.page.evaluate("""() => {
                   const r=document.querySelector('#screenShell').getBoundingClientRect();
                   const s=document.querySelector('#screenStage').getBoundingClientRect();

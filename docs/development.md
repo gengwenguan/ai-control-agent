@@ -88,6 +88,17 @@ Bouncy Castle 的重复 OSGi manifest 由 Gradle packaging 排除。
 API 22 使用构造编码器时的采集 Looper。格式、输出和错误回调与 EGL 操作串行，
 输出先在 finally 中释放 buffer，错误再交回采集控制器；不混用同步 dequeue。
 接口与线程约定见 [Android MediaCodec](https://developer.android.com/reference/android/media/MediaCodec#setCallback(android.media.MediaCodec.Callback,%20android.os.Handler))。
+播放声音入口为 `/api/v1/screen/audio`，Android 10+ 的 `PlaybackAudioEncoder`
+在独立线程读取 AudioPlaybackCapture 的 PCM16，编码为 48 kHz 双声道 Opus。
+音频独立于 VirtualDisplay 与 AVC；与视频共用已有录屏会话，不另建虚拟屏幕。
+`AudioStream` 每订阅保留 3 包，`AudioWebSocket` 复用序号发送窗口限制未确认数据。
+网页 `AudioDecoder` 解码后用 Web Audio 排程，累计 ACK 在播放排程或丢弃后发送。
+解码输出按顺序关联输入序号，避免浏览器微秒时间戳取整导致 ACK 丢失。
+音频错误关闭音频订阅，视频和控制保持各自生命周期。视频模式默认开启声音，
+浏览器允许播放后才订阅采集；自动播放受限时点击“开启声音”。
+最后一个订阅结束后释放 AudioRecord 和编码器。实机验证应使用允许系统捕获的外部播放应用，
+确认真实 PCM 非静音、Opus 解码、静音/页面隐藏释放和慢客户端隔离；
+仅收到包或连接成功不足以证明听到声音。
 `VideoStream` 为每个订阅保留最多 3 个压缩帧；丢帧后等 IDR，网络写阻塞不进入采集线程。
 Web 的 `VideoDecoder` 检测实际 SPS 配置，Canvas 只保留最新已解码帧。
 TLS 输出合并 WebSocket 帧头写入，每帧显式刷新；视频连接启用 TCP_NODELAY，目标码率 700 kbps。
@@ -387,6 +398,8 @@ python3 -m venv .venv
 .venv/bin/python tests/integration/web_multitouch.py --wss
 .venv/bin/python tests/integration/web_layout.py
 .venv/bin/python tests/integration/web_video_recovery.py
+.venv/bin/python tests/integration/web_audio.py
+.venv/bin/python tests/integration/web_landscape_video.py
 ```
 
 Windows 对应使用 `.venv\Scripts\python.exe`。

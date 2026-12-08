@@ -107,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def select_setting(page, selector, value):
+    if page.locator("#restoreControls").is_visible():
+        page.locator("#restoreControls").click()
     page.locator("#openPanel").click()
     page.select_option(selector, value)
     page.locator("#closePanel").click()

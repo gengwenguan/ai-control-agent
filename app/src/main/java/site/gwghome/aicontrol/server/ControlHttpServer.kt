@@ -17,6 +17,8 @@ import site.gwghome.aicontrol.capture.FrameStore
 import site.gwghome.aicontrol.capture.ScreenFrame
 import site.gwghome.aicontrol.capture.CaptureDemand
 import site.gwghome.aicontrol.capture.VideoStream
+import site.gwghome.aicontrol.capture.AudioStream
+import site.gwghome.aicontrol.capture.PlaybackAudioEncoder
 import site.gwghome.aicontrol.DeviceProfile
 import site.gwghome.aicontrol.BuildConfig
 import site.gwghome.aicontrol.control.AccessibilityBridge
@@ -68,6 +70,7 @@ class ControlHttpServer(
     private val captureDemand: (() -> CaptureDemand?)? = null,
     private val httpsStatus: (() -> JSONObject?)? = null,
     private val videoStream: (() -> VideoStream?)? = null,
+    private val audioStream: (() -> AudioStream?)? = null,
 ) : NanoWSD(host, port) {
     private val appContext = context.applicationContext ?: context
     private val profile = DeviceProfile.detect(appContext)
@@ -91,6 +94,9 @@ class ControlHttpServer(
     override fun openWebSocket(handshake: IHTTPSession): WebSocket =
         if (handshake.uri == "/api/v1/control") {
             ControlWebSocket(handshake, requireNotNull(connectionSocket.get()), instanceId, this, backend)
+        } else if (handshake.uri == "/api/v1/screen/audio") {
+            AudioWebSocket(handshake, requireNotNull(connectionSocket.get()), instanceId,
+                requireNotNull(audioStream?.invoke()))
         } else {
             VideoWebSocket(handshake, requireNotNull(connectionSocket.get()), instanceId,
                 requireNotNull(videoStream?.invoke()))
@@ -106,7 +112,7 @@ class ControlHttpServer(
                 val origin = session.headers["origin"]
                 val expected = "https://${session.headers["host"]}"
                 when {
-                    session.method != Method.GET || session.uri !in setOf("/api/v1/screen/video", "/api/v1/control") ->
+                    session.method != Method.GET || session.uri !in setOf("/api/v1/screen/video", "/api/v1/screen/audio", "/api/v1/control") ->
                         problemResponse(ApiProblem(Response.Status.NOT_FOUND, "not_found", "接口不存在"))
                     socket !is javax.net.ssl.SSLSocket ->
                         problemResponse(ApiProblem(Response.Status.BAD_REQUEST, "wss_required", "长连接需要 HTTPS/WSS"))
@@ -115,6 +121,8 @@ class ControlHttpServer(
                     session.uri == "/api/v1/screen/video" &&
                         (profile.isTv || videoStream?.invoke() == null || !frameStore.status().projectionActive) ->
                         problemResponse(ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "video_unavailable", "视频需要手机录屏授权"))
+                    session.uri == "/api/v1/screen/audio" && audioUnavailableReason() != null ->
+                        problemResponse(ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "audio_unavailable", requireNotNull(audioUnavailableReason())))
                     else -> super.serve(session)
                 }
             } else route(session)
@@ -206,6 +214,19 @@ class ControlHttpServer(
         return jsonResponse(Response.Status.OK, body)
     }
 
+    private val opusEncoderAvailable by lazy {
+        Build.VERSION.SDK_INT >= 29 && PlaybackAudioEncoder.supported()
+    }
+
+    private fun audioUnavailableReason(): String? = when {
+        profile.isTv || Build.VERSION.SDK_INT < 29 -> "播放声音采集需要 Android 10 及以上手机"
+        appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED ->
+            "请在手机增强设置中授权播放声音采集"
+        audioStream?.invoke() == null || !frameStore.status().projectionActive -> "播放声音采集需要手机录屏授权"
+        !opusEncoderAvailable -> "手机没有可用的 Opus 编码器"
+        else -> audioStream?.invoke()?.error
+    }
+
     private fun statusJson(): JSONObject {
         val demand = captureDemand?.invoke()
         val schedule = demand?.schedule()
@@ -222,6 +243,7 @@ class ControlHttpServer(
                 JSONObject()
                     .put("screenCapture", captureAvailable)
                     .put("screenVideo", !profile.isTv && videoStream?.invoke() != null && capture.projectionActive)
+                    .put("playbackAudio", audioUnavailableReason() == null)
                     .put("coordinateGestures", captureAvailable && backend.isGestureAvailable)
                     .put("continuousDrag", captureAvailable && backend.isDragAvailable)
                     .put("maxTouchPoints", backend.maxTouchPoints)
@@ -252,6 +274,13 @@ class ControlHttpServer(
                 .put("subscribers", videoStream?.invoke()?.subscriberCount ?: 0)
                 .put("url", "/api/v1/screen/video").put("transport", "wss")
                 .put("codec", "h264").put("maxFps", 30).put("maxDimension", 1280))
+            .put("audio", JSONObject()
+                .put("available", audioUnavailableReason() == null)
+                .put("reason", audioUnavailableReason() ?: JSONObject.NULL)
+                .put("active", audioStream?.invoke()?.active == true)
+                .put("subscribers", audioStream?.invoke()?.subscriberCount ?: 0)
+                .put("url", "/api/v1/screen/audio").put("transport", "wss")
+                .put("source", "playback").put("codec", "opus").put("sampleRate", 48_000).put("channels", 2))
             .put(
                 "server",
                 JSONObject()

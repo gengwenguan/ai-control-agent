@@ -18,8 +18,8 @@ android {
         applicationId = "site.gwghome.aicontrol"
         minSdk = 22
         targetSdk = 35
-        versionCode = 59
-        versionName = "0.1.58"
+        versionCode = 62
+        versionName = "0.1.61"
 
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
