@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Phone and TV Control API
-  version: 1.11.0
+  version: 1.12.0
   description: |
     Screen capture and explicit remote-control API for an Android device.
     All responses close the HTTP connection. Frame images retain the newest six
@@ -13,6 +13,13 @@ info:
     An ADB-started standalone shell backend supports UiAutomation, native DPAD
     and touch input on API 22+, and survives stopping the ordinary app.
     The HTTP control service can run without screen capture consent.
+    Phone APKs may also serve the same routes over optional HTTPS on port 9443.
+    HTTPS shares the HTTP backend, instance ID and request cache. The HTTPS active
+    state is based on certificate validity; a renewal error does not disable a
+    still-valid installed certificate. Renewal details are shown in phone setup.
+    Certificate
+    management credentials authenticate the client to camera-hub only; neither
+    control listener provides caller authentication. Shell/TV HTTPS is unavailable.
     Server-side action wait timeouts and interrupted request threads cancel
     actions that have not started. Already-started effects may remain; observe
     the UI, screen or drag state before retrying. Client-side read timeouts or
@@ -1154,7 +1161,7 @@ components:
           description: If provided, the focused input must belong to this package.
     Status:
       type: object
-      required: [service, instanceId, controlBackend, controlConnected, deviceType, capabilities, deviceState, authenticationRequired, guideUrl, openapiUrl, accessibilityConnected, textInputAvailable, uiAvailable, dragAvailable, capture, server]
+      required: [service, instanceId, controlBackend, controlConnected, deviceType, capabilities, deviceState, authenticationRequired, https, guideUrl, openapiUrl, accessibilityConnected, textInputAvailable, uiAvailable, dragAvailable, capture, server]
       properties:
         instanceId:
           $ref: "#/components/schemas/InstanceId"
@@ -1177,6 +1184,24 @@ components:
         authenticationRequired:
           type: boolean
           enum: [false]
+          description: Also false on HTTPS; the Hub certificate token is not control API authentication.
+        https:
+          type: object
+          description: Phone APK optional listener state; active is local readiness, not external reachability.
+          required: [enabled, active, port, state]
+          properties:
+            enabled:
+              type: boolean
+            active:
+              type: boolean
+              description: A live listener has a currently valid local certificate.
+            port:
+              type: integer
+              enum: [9443]
+            state:
+              type: string
+              enum: [unavailable, idle, pending, ready, waiting_network, authorization_required, error]
+              description: TV and standalone Shell report unavailable. No token, CSR or private key is exposed.
         guideUrl:
           type: string
           enum: [/api/v1/guide]
@@ -1275,6 +1300,7 @@ components:
               type: string
             port:
               type: integer
+              description: Basic HTTP listener port; HTTPS port is reported separately in https.port.
     DeviceCapabilities:
       type: object
       description: Service capability at read time; specific apps may reject an action.

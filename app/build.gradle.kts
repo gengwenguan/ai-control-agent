@@ -18,8 +18,8 @@ android {
         applicationId = "site.gwghome.aicontrol"
         minSdk = 22
         targetSdk = 35
-        versionCode = 43
-        versionName = "0.1.42"
+        versionCode = 45
+        versionName = "0.1.44"
 
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
@@ -36,6 +36,10 @@ android {
         jvmTarget = "17"
     }
 
+    packaging {
+        resources.excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+    }
+
     lint {
         abortOnError = true
         disable += setOf("GradleDependency", "AndroidGradlePluginVersion", "OldTargetApi")
@@ -48,6 +52,7 @@ tasks.named("preBuild") {
 
 dependencies {
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
 
     testImplementation("junit:junit:4.13.2")
 }

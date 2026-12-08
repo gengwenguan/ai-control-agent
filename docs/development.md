@@ -10,6 +10,7 @@
 | Kotlin | 2.1.20 | Android 源码与标准库 |
 | Gradle Wrapper | 8.11.1 | 仓库内 `gradlew`，附发行包 SHA-256 |
 | NanoHTTPD | 2.3.1 | 设备内 HTTP 服务 |
+| Bouncy Castle bcpkix / bcprov / bcutil | 1.79 | 手机本地 EC 私钥、PKCS#10 CSR；显式 Provider，不替换 Android 全局 Provider |
 | JUnit | 4.13.2 | JVM 单元测试 |
 | Python 3 | 按脚本使用；部署脚本仅需标准库 | 部署与集成验证 |
 | Playwright Python + Chromium | 仅 Web 集成测试需要 | 本地浏览器验证 |
@@ -70,6 +71,19 @@ Shell、SYNC push/pull、超时、取消和受保护的部署顺序。
 
 首页网络地址发现与 URL 生成集中在 `DeviceAddresses.kt`，不依赖 Android UI；
 已有 `LanAddressTest` 覆盖 IPv4 范围、IPv6 类型、URL 括号和接口 scope 处理。
+
+证书增强在 `certificates/DeviceCertificates.kt`、`CertificateProtocol.kt`，
+原生 UI 仅提供 Hub HTTPS origin、专用 Token 和子域名标签。ACCESS_NETWORK_STATE
+是正常权限；稳定 IPv6 来自公开 LinkAddress 标记。9443 的 `ControlHttpsServer`
+将请求交给现有 ControlHttpServer，证书更新只切换新连接的 SSLContext。
+配置与私钥位于 App 私有 `files/device-certificates/`，不从公共 API 暴露。
+Bouncy Castle 的重复 OSGi manifest 由 Gradle packaging 排除。
+
+新增 `certificates/CertificateProtocolTest.kt` 覆盖配置、地址归属、CSR 签名/SAN、
+CA 信任、域名/公钥/版本与过期证书。当前按移动端默认流程只生成，未编译或运行；
+APK assemble/lint 通过不代表单测或真实签发链路已经验收。
+设备验收流程见 [手机域名接入](phone-setup.md#域名与-https)，完整三端契约见
+[统一证书管理](design/unified-certificate-service.md)。
 
 ### Web 集成检查
 

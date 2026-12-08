@@ -1,10 +1,15 @@
 # AI Control Agent
 
-让 AI 客户端和浏览器通过 HTTP 观察、操作 Android 手机与安卓电视。
+让 AI 客户端和浏览器通过 HTTP / HTTPS 观察、操作 Android 手机与安卓电视。
 
 项目提供截图、控件读取、应用启动、文字输入、点击、滑动、持续拖动和电视方向键，
 并在设备上提供 Web 控制页面及带实时能力信息的 AI 操作指南。
-当前 APK 版本为 **0.1.42**；版本配置见 [app/build.gradle.kts](app/build.gradle.kts)。
+当前 APK 版本为 **0.1.44**；版本配置见 [app/build.gradle.kts](app/build.gradle.kts)。
+手机可在“可选增强 → 域名与 HTTPS”填写 Hub HTTPS 地址、专用证书管理 Token、
+子域名标签，自动注册和续期，并提供 HTTPS 9443。接入方式见
+[手机首次部署](docs/phone-setup.md#域名与-https)。
+统一证书功能已在 MI6 与摄像头部署，HTTPS、安装回执及视频/音频通道通过验证；
+验证范围见[三端部署记录](docs/research/certificate-fixes-deployment-20261208.md)。下方历史截图不包含新增配置。
 
 ## 界面预览
 
@@ -29,6 +34,8 @@ AI Control Agent 是运行在 Android 手机和安卓电视上的 HTTP 远控服
 ```mermaid
 flowchart LR
     Client["外部 AI 客户端 / 浏览器"] --> HTTP["设备 HTTP 服务 :9080"]
+    Client --> HTTPS["手机可选 HTTPS :9443"]
+    HTTPS --> HTTP
     HTTP --> Phone["普通 App：无障碍按需截图 + 可选 MediaProjection"]
     HTTP --> Shell["安卓电视 ShellAgent：UiAutomation"]
     Phone --> PhoneApps["手机界面与应用"]
@@ -232,6 +239,7 @@ Shell 模式则应有 `controlBackend:"adb_shell"`。
 - [手机 AI 指南](docs/ai-guide.md)、[电视 AI 指南](docs/tv-guide.md)
 - [API 契约](docs/openapi.yaml)、[持续拖动](docs/drag-guide.md)
 - [电视服务详细架构与恢复](docs/tv-service-architecture.md)
+- [统一设备证书管理设计](docs/design/unified-certificate-service.md)
 - [开源发布准备清单](OPEN_SOURCE_CHECKLIST.md)
 
 开发阶段的原始实机报告、日志和截图已移到仓库外的私有归档。

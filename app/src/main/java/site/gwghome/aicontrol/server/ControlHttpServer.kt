@@ -63,6 +63,7 @@ class ControlHttpServer(
     private val backend: ControlBackend = AccessibilityBridge,
     private val assetLoader: ((String) -> ByteArray)? = null,
     private val captureDemand: (() -> CaptureDemand?)? = null,
+    private val httpsStatus: (() -> JSONObject?)? = null,
 ) : NanoHTTPD(host, port) {
     private val appContext = context.applicationContext ?: context
     private val profile = DeviceProfile.detect(appContext)
@@ -201,6 +202,8 @@ class ControlHttpServer(
             )
             .put("deviceState", deviceStateJson())
             .put("authenticationRequired", false)
+            .put("https", httpsStatus?.invoke() ?: JSONObject()
+                .put("enabled", false).put("active", false).put("port", 9443).put("state", "unavailable"))
             .put("guideUrl", GUIDE_PATH)
             .put("openapiUrl", "/api/v1/openapi.yaml")
             .put("accessibilityConnected", backend.name == "accessibility" && backend.isConnected)

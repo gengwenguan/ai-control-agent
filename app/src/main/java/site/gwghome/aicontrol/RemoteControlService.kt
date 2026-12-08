@@ -21,6 +21,7 @@ import site.gwghome.aicontrol.capture.FrameStore
 import site.gwghome.aicontrol.capture.PhoneCaptureRouter
 import site.gwghome.aicontrol.capture.ScreenCaptureController
 import site.gwghome.aicontrol.server.ControlHttpServer
+import site.gwghome.aicontrol.certificates.DeviceCertificates
 import site.gwghome.aicontrol.tv.TvSetupManager
 
 class RemoteControlService : Service() {
@@ -30,6 +31,7 @@ class RemoteControlService : Service() {
     private var accessibilityCaptureController: AccessibilityScreenshotController? = null
     private var phoneCaptureRouter: PhoneCaptureRouter? = null
     private var httpServer: ControlHttpServer? = null
+    private var certificates: DeviceCertificates? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -48,6 +50,7 @@ class RemoteControlService : Service() {
             captureDemand = {
                 if (profile.isTv) captureController?.demand else phoneCaptureRouter
             },
+            httpsStatus = { certificates?.publicStatus() },
         ).also {
             it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
         }
@@ -55,6 +58,13 @@ class RemoteControlService : Service() {
         activeCaptureDemand = phoneCaptureRouter
         isRunning = true
         if (!profile.isTv) {
+            // Optional certificate setup must not prevent the basic control service from starting.
+            runCatching {
+                DeviceCertificates.get(this).also {
+                    certificates = it
+                    it.attach(requireNotNull(httpServer))
+                }
+            }
             TvSetupManager.get(this).onControlServiceStarted()
         }
     }
@@ -100,6 +110,8 @@ class RemoteControlService : Service() {
         accessibilityCaptureController?.close()
         accessibilityCaptureController = null
         phoneCaptureRouter = null
+        certificates?.detach()
+        certificates = null
         httpServer?.stop()
         httpServer = null
         isRunning = false

@@ -19,16 +19,20 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import site.gwghome.aicontrol.control.AccessibilityBridge
 import site.gwghome.aicontrol.tv.TvSetupManager
+import site.gwghome.aicontrol.certificates.CertificateSettings
+import site.gwghome.aicontrol.certificates.DeviceCertificates
 
 class MainActivity : Activity() {
     private val profile by lazy { DeviceProfile.detect(this) }
@@ -57,6 +61,13 @@ class MainActivity : Activity() {
     private var ipv6AccessText: TextView? = null
     private var optionalContent: LinearLayout? = null
     private var optionalHeader: TextView? = null
+    private var certificateStatus: TextView? = null
+    private var certificateSuffix: TextView? = null
+    private var certificateAddress: TextView? = null
+    private var certificateSave: Button? = null
+    private var certificateDisable: Button? = null
+    private var certificateCopy: Button? = null
+    private val certificates by lazy { DeviceCertificates.get(this) }
     private var backgroundIndicator: OptionalIndicator? = null
     private var notificationIndicator: OptionalIndicator? = null
     private var captureIndicator: OptionalIndicator? = null
@@ -307,6 +318,73 @@ class MainActivity : Activity() {
         captureStatus = ui.text("", 13f, NativeUi.GREEN).also { capture.addView(it, ui.params(10)) }
         capture.addView(ui.button(getString(R.string.button_start_capture)) { requestScreenCapture() }, ui.params(12))
 
+        val domain = feature(R.string.certificate_title, R.string.certificate_help)
+        val initial = certificates.settings
+        fun input(label: Int, hint: Int, value: String, type: Int): EditText {
+            domain.addView(ui.text(getString(label), 13f, NativeUi.INK, true), ui.params(12))
+            return EditText(this).apply {
+                setText(value)
+                setHint(hint)
+                inputType = type
+                setSingleLine(true)
+                setTextColor(NativeUi.INK)
+                setHintTextColor(NativeUi.MUTED)
+                textSize = 14f
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = ui.shape(NativeUi.WHITE, 10, NativeUi.BORDER)
+            }.also { domain.addView(it, ui.params(6)) }
+        }
+        val hub = input(R.string.certificate_hub_label, R.string.certificate_hub_hint, initial.hubUrl,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val token = input(R.string.certificate_token_label,
+            if (initial.token.isEmpty()) R.string.certificate_token_hint else R.string.certificate_token_saved,
+            "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            token.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val label = input(R.string.certificate_subdomain_label, R.string.certificate_subdomain_hint, initial.subdomain,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        certificateSuffix = ui.text("", 12f).also { domain.addView(it, ui.params(8)) }
+        certificateStatus = ui.text("", 13f).also { domain.addView(it, ui.params(12)) }
+        certificateAddress = ui.text("", 12f, NativeUi.INK).apply {
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }.also { domain.addView(it, ui.params(6)) }
+        fun save(settings: CertificateSettings, disabled: Boolean) {
+            certificateSave?.isEnabled = false
+            certificateDisable?.isEnabled = false
+            certificates.configure(settings) { error ->
+                if (isFinishing || isDestroyed) return@configure
+                certificateSave?.isEnabled = true
+                certificateDisable?.isEnabled = true
+                if (error != null) {
+                    showUnavailable(getString(when (error) {
+                        "invalid_hub_url" -> R.string.certificate_invalid_hub
+                        "invalid_subdomain" -> R.string.certificate_invalid_subdomain
+                        "invalid_token" -> R.string.certificate_invalid_token
+                        else -> R.string.certificate_save_failed
+                    }))
+                } else {
+                    token.setText("")
+                    token.setHint(if (disabled) R.string.certificate_token_hint else R.string.certificate_token_saved)
+                    if (disabled) {
+                        hub.setText("")
+                        label.setText("")
+                    }
+                }
+                updateCertificateStatus()
+            }
+        }
+        certificateSave = ui.button(getString(R.string.certificate_save), true) {
+            save(CertificateSettings(hub.text.toString(), token.text.toString(), label.text.toString()), false)
+        }.also { domain.addView(it, ui.params(12)) }
+        certificateDisable = ui.button(getString(R.string.certificate_disable)) {
+            save(CertificateSettings(), true)
+        }.also { domain.addView(it, ui.params(8)) }
+        certificateCopy = ui.button(getString(R.string.certificate_copy)) {
+            if (certificates.active) copyAddress("https://${certificates.status.domain}:9443", false)
+        }.also { domain.addView(it, ui.params(8)) }
+
         val television = feature(R.string.setup_tv_title, R.string.setup_tv_help)
         television.addView(ui.button(getString(R.string.button_setup_tv)) {
             startActivity(Intent(this, TvSetupActivity::class.java))
@@ -428,6 +506,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateStatus() {
+        updateCertificateStatus()
         val connected = AccessibilityBridge.isConnected
         val running = RemoteControlService.isRunning
         val capture = RemoteControlService.captureStatus
@@ -515,6 +594,40 @@ class MainActivity : Activity() {
             !connected -> R.string.home_needs_accessibility
             else -> R.string.home_ready
         }))
+    }
+
+    private fun updateCertificateStatus() {
+        val text = certificateStatus ?: return
+        val status = certificates.status
+        val active = certificates.active
+        val stage = getString(when {
+            !certificates.settings.enabled -> R.string.certificate_idle
+            !RemoteControlService.isRunning -> R.string.certificate_waiting_service
+            status.state == "authorization_required" -> R.string.certificate_authorization_required
+            status.state == "waiting_network" -> R.string.certificate_waiting_network
+            status.state == "error" -> R.string.certificate_error
+            active && status.state == "ready" -> R.string.certificate_ready
+            else -> R.string.certificate_pending
+        })
+        val serviceText = if (active && status.state != "ready") {
+            getString(R.string.certificate_existing_active, stage)
+        } else stage
+        val managementText = status.managementError?.let {
+            val retry = if (status.retryAtEpoch > 0) {
+                java.text.DateFormat.getDateTimeInstance().format(java.util.Date(status.retryAtEpoch * 1000))
+            } else getString(R.string.certificate_retry_pending)
+            getString(R.string.certificate_management_error, it, retry)
+        }
+        text.updateText(listOfNotNull(serviceText, managementText).joinToString("\n"))
+        text.setTextColor(if (active) NativeUi.GREEN else NativeUi.MUTED)
+        certificateSuffix?.updateText(if (status.baseDomain.isEmpty()) {
+            getString(R.string.certificate_suffix_pending)
+        } else getString(R.string.certificate_suffix, status.baseDomain))
+        certificateAddress?.updateText(listOfNotNull(
+            status.domain.takeIf { it.isNotEmpty() }?.let { "https://$it:9443" },
+            status.ipv6.takeIf { it.isNotEmpty() },
+        ).joinToString("\n"))
+        certificateCopy?.isEnabled = active && status.domain.isNotEmpty()
     }
 
     private fun TextView.updateText(value: String) {
