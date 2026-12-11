@@ -19,6 +19,9 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
     let holdWrites = 0, writeDelayMs = 0, delayedWrites = 0, releasedWrites = 0, fetchStreams = 0;
     let fetchGate, heldFetch = false;
     let dropFeedback = false, droppedFeedback = 0, repeatedFeedback = 0, lastDropped;
+    let dropMoves = 0;
+    const heldMoves = new Map();
+    let holdPing;
     let resultProbe;
     const resultText = new TextDecoder();
     const subgroup = (bytes) => {
@@ -86,6 +89,17 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
                     const writer = getWriter();
                     const write = writer.write.bind(writer);
                     writer.write = (bytes) => {
+                        const message = resultText.decode(bytes);
+                        if (message.includes('"requestId":"move-lost"')) {
+                            dropMoves++;
+                            return Promise.resolve();
+                        }
+                        for (const id of ["move-old", "move-before-boundary"]) {
+                            if (message.includes(`"requestId":"${id}"`)) {
+                                heldMoves.set(id, () => write(bytes));
+                                return Promise.resolve();
+                            }
+                        }
                         if (dropFeedback) {
                             const key = bytes.join(",");
                             if (key !== lastDropped) {
@@ -130,6 +144,12 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
                 const write = writer.write.bind(writer);
                 let first = true;
                 writer.write = async (chunk) => {
+                    if (holdPing && resultText.decode(chunk).includes('"type":"ping"')) {
+                        const gate = holdPing;
+                        holdPing = undefined;
+                        gate.held = true;
+                        await gate.wait;
+                    }
                     if (first) {
                         first = false;
                         // Draft-22 FETCH_HEADER begins with stream type 0x5.
@@ -210,6 +230,51 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
             fast.send({type: "videoConsumed", timestampUs: String(timestamp)});
         }, () => {}).catch((error) => { fastError = error; });
         await waitFor(() => results[0]?.type === "ready" && deltas > 0, "missing ready/video");
+        const move = (requestId, x) => ({
+            requestId, instanceId: "fixture", dragId: "one", phase: "move", dragErrorsOnly: true,
+            boundary: false, screenEpoch: "1", space: "normalized", durationMs: 32,
+            pointers: [{id: 1, point: {x, y: .5}}],
+        });
+        const reliableSeen = (id) => results.some((message) => message.requestId === id);
+        const moveResults = () => results.filter((message) => message.type === "fixtureMove").map((message) => message.body);
+        action(fast, "move-anchor");
+        await waitFor(() => reliableSeen("move-anchor") || fastError, "lost reliable move anchor");
+        if (fastError) throw fastError;
+        await waitFor(() => fast.sendMove(move("move-lost", .2)), "move track was not subscribed");
+        if (!fast.sendMove(move("move-old", .3))) throw new Error("move track closed");
+        await waitFor(() => dropMoves === 1 && heldMoves.has("move-old"), "missing datagram fault injection");
+        const newest = move("move-newest", .4);
+        if (!fast.sendMove(newest)) throw new Error("move track closed");
+        await waitFor(() => moveResults().length === 1 || fastError, "lost move blocked newer datagram");
+        await heldMoves.get("move-old")();
+        if (!fast.sendMove(move("move-before-boundary", .5))) throw new Error("move track closed");
+        await waitFor(() => heldMoves.has("move-before-boundary"), "missing boundary fault injection");
+        action(fast, "move-boundary");
+        await waitFor(() => reliableSeen("move-boundary") || fastError, "datagram blocked reliable boundary");
+        await heldMoves.get("move-before-boundary")();
+        const after = move("move-after-boundary", .6);
+        if (!fast.sendMove(after)) throw new Error("move track closed");
+        await waitFor(() => moveResults().some((body) => body.requestId === after.requestId) || fastError,
+            "lost move after reliable boundary");
+        if (fastError) throw fastError;
+        let releasePing;
+        const ping = {wait: new Promise(resolve => {releasePing = resolve;})};
+        holdPing = ping;
+        fast.send({type: "ping"});
+        try {
+            await waitFor(() => ping.held || fastError, "heartbeat was not held");
+            if (!fast.sendMove(move("move-past-delayed-ping", .7))) throw new Error("move track closed");
+            await waitFor(() => moveResults().some(body => body.requestId === "move-past-delayed-ping") || fastError,
+                "delayed heartbeat blocked movement");
+        } finally {
+            releasePing();
+        }
+        if (fastError) throw fastError;
+        if (JSON.stringify(moveResults().map(({requestId, pointers}) => ({requestId, pointers}))) !==
+            JSON.stringify([newest, after, move("move-past-delayed-ping", .7)]
+                .map(({requestId, pointers}) => ({requestId, pointers})))) {
+            throw new Error("stale datagram was delivered or pointer format changed");
+        }
         let framesWhileWaitingForKey = 0;
         if (delayedKey) {
             let wanted = keys.length + 1;

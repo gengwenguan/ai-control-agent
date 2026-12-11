@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn accepts_catalogs_without_a_drag_move_track() -> Result<()> {
+    let control: ControlCatalog = serde_json::from_value(serde_json::json!({
+        "controlSessionId": "peer",
+        "commandsNamespace": "ai-control/fixture/control/peer",
+        "commandsTrack": "commands",
+        "resultsTrack": "results",
+        "videoFeedbackTrack": "video-feedback",
+    }))?;
+    assert!(control.drag_move_track.is_none());
+    assert!(!control.drag_move_action_anchor);
+    Ok(())
+}
+
 fn fixture() -> Result<(
     moq_net::origin::Producer,
     moq_net::origin::Route,

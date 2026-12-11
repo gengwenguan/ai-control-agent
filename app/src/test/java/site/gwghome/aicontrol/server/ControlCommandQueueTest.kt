@@ -73,6 +73,22 @@ class ControlCommandQueueTest {
     }
 
     @Test
+    fun clockPreservesLatestDatagramButEndSupersedesIt() {
+        val queue = ControlCommandQueue<String>()
+        queue.offerLatestMove("old")
+        queue.offerLatestMove("latest")
+        queue.offer("clock", preserveLatestMove = true)
+        assertEquals("clock", requireNotNull(queue.take()).value)
+        assertEquals("latest", requireNotNull(queue.take()).value)
+
+        queue.offerLatestMove("before-end")
+        queue.offer("end")
+        queue.offerLatestMove("after-end")
+        assertEquals("end", requireNotNull(queue.take()).value)
+        assertEquals("after-end", requireNotNull(queue.take()).value)
+    }
+
+    @Test
     fun executingMoveIsNotReplacedByNewTargets() {
         val queue = ControlCommandQueue<String>()
         queue.offer("start", group)

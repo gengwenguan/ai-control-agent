@@ -117,6 +117,10 @@ pub struct ControlCatalog {
     pub commands_track: String,
     pub results_track: String,
     pub video_feedback_track: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drag_move_track: Option<String>,
+    #[serde(default)]
+    pub drag_move_action_anchor: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]

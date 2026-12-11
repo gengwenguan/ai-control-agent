@@ -24,6 +24,9 @@ use crate::{ControlCatalog, Identity, Publication, endpoint_matches, listen};
 pub const COMMANDS: &str = "commands";
 pub const RESULTS: &str = "results";
 const VIDEO_FEEDBACK: &str = "video-feedback";
+const DRAG_MOVES: &str = "drag-moves";
+const MAX_MOVE_DATAGRAM: usize = 1000;
+const EVENT_CAPACITY: usize = 96;
 const MAX_PEERS: usize = 8;
 const MAX_TICKETS: usize = 24;
 const MAX_MESSAGE: usize = 16 * 1024;
@@ -37,6 +40,10 @@ pub enum Event {
         id: String,
     },
     Command {
+        id: String,
+        message: String,
+    },
+    DragMove {
         id: String,
         message: String,
     },
@@ -122,7 +129,7 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn start(bind: SocketAddr, identity: Arc<Identity>, instance_id: String) -> Result<Self> {
-        let (tx, events) = flume::bounded(96);
+        let (tx, events) = flume::bounded(EVENT_CAPACITY);
         let (video, _) = broadcast::channel(3);
         let state = Arc::new(Shared {
             events: tx,
@@ -315,6 +322,8 @@ async fn peer(
             commands_track: COMMANDS.into(),
             results_track: RESULTS.into(),
             video_feedback_track: VIDEO_FEEDBACK.into(),
+            drag_move_track: Some(DRAG_MOVES.into()),
+            drag_move_action_anchor: true,
         }),
     )?;
     let mut results = publication.results.take().context("no results track")?;
@@ -344,13 +353,8 @@ async fn peer(
     let notify = |event| state.events.try_send(event);
     let (send_command, mut commands) = mpsc::channel(64);
     let receiver = receive_commands(&incoming, &commands_namespace, send_command);
-    let open_feedback = async {
-        let mut route = incoming.consume().follow(&commands_namespace, None).ok()?;
-        let broadcast = route.available().await.ok()??;
-        let mut feedback = broadcast.datagrams(VIDEO_FEEDBACK).ok()?;
-        feedback.set_priority(32);
-        Some((broadcast, feedback))
-    };
+    let open_feedback = open_datagrams(&incoming, &commands_namespace, VIDEO_FEEDBACK);
+    let open_moves = open_datagrams(&incoming, &commands_namespace, DRAG_MOVES);
     // Keep producers alive until the session driver has sent its chosen close.
     // Dropping an unfinished video group first can race that close with a
     // generic protocol/track error and hide the actual timeout reason.
@@ -367,10 +371,14 @@ async fn peer(
             let mut allowed = false;
             let mut waiting_for_key = false;
             let mut command_seq = 0;
+            let mut action_seq = 0;
             let mut command_at = Instant::now();
             let mut opening_feedback = true;
             let mut feedback: Option<(moq_broadcast::Consumer, datagram::Consumer)> = None;
-            tokio::pin!(open_feedback);
+            let mut opening_moves = true;
+            let mut moves: Option<(moq_broadcast::Consumer, datagram::Consumer)> = None;
+            let mut move_seq = 0;
+            tokio::pin!(open_feedback, open_moves);
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tokio::select! {
@@ -392,6 +400,34 @@ async fn peer(
                             Ok(None) | Err(_) => feedback = None,
                         }
                     },
+                    track = &mut open_moves, if opening_moves => {
+                        opening_moves = false;
+                        moves = track;
+                    },
+                    packet = async { moves.as_mut().unwrap().1.recv().await }, if moves.is_some() => {
+                        match packet {
+                            Ok(Some(packet)) => {
+                                let seq = packet.timestamp.value();
+                                if seq > move_seq && packet.payload.len() <= MAX_MOVE_DATAGRAM
+                                    && let Ok(movement) = serde_json::from_slice::<DragMove>(&packet.payload)
+                                    // New clients anchor to the last action. Older ones may
+                                    // also reference a later heartbeat or clock already received.
+                                    && action_seq != 0
+                                    && (action_seq..=command_seq).contains(&movement.after_command_seq)
+                                {
+                                    move_seq = seq;
+                                    // Reserve space for reliable commands and lifecycle events.
+                                    if state.events.len() < EVENT_CAPACITY / 2 {
+                                        let message = serde_json::json!({
+                                            "path": "/api/v1/actions/drag", "body": movement.body
+                                        }).to_string();
+                                        let _ = notify(Event::DragMove { id: id.into(), message });
+                                    }
+                                }
+                            }
+                            Ok(None) | Err(_) => moves = None,
+                        }
+                    },
                     message = commands.recv() => {
                         let command = message.context("commands closed")?;
                         if command.control_session_id != id || command.instance_id != instance {
@@ -408,6 +444,7 @@ async fn peer(
                                     || body.get("instanceId").and_then(|value| value.as_str()) != Some(instance) {
                                     bail!(CloseReason::InvalidCommand);
                                 }
+                                action_seq = command.seq;
                                 let message = serde_json::json!({ "path": path, "body": body }).to_string();
                                 notify(Event::Command { id: id.into(), message })?;
                             }
@@ -492,6 +529,25 @@ async fn peer(
     let _ = publication.catalog.finish();
     let _ = session.close().await;
     Ok((reason, detail, video.progress()))
+}
+
+async fn open_datagrams(
+    incoming: &moq_net::origin::Producer,
+    path: &str,
+    name: &str,
+) -> Option<(moq_broadcast::Consumer, datagram::Consumer)> {
+    let mut route = incoming.consume().follow(path, None).ok()?;
+    let broadcast = route.available().await.ok()??;
+    let mut datagrams = broadcast.datagrams(name).ok()?;
+    datagrams.set_priority(32);
+    Some((broadcast, datagrams))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DragMove {
+    after_command_seq: u64,
+    body: serde_json::Value,
 }
 
 fn close_failure(result: Result<()>, fallback: CloseReason) -> (CloseReason, String) {

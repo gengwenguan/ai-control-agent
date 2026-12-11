@@ -46,6 +46,15 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                Event::DragMove { id, message } => {
+                    let data: Value = serde_json::from_str(&message)?;
+                    server.result(
+                        &id,
+                        json!({"type":"fixtureMove", "body":data["body"]})
+                            .to_string()
+                            .into(),
+                    );
+                }
                 Event::Video { id, active: true } => {
                     server.allow_video(&id);
                     viewers.insert(id);

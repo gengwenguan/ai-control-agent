@@ -493,13 +493,49 @@ paths:
         without waiting for the group's FIN. Group-end checks run concurrently
         with a bounded count; an extra object closes the session, while a reset
         or expiry after the complete command does not undo or replay it.
-        Results use the same ready/result/clock JSON as WSS. The bundled
-        browser can FETCH a missing results group. The publisher uses a 3-second
+        Results use the same ready/result/clock JSON as WSS by default.
+        A MoQ ready message with dragErrorsOnly:true lets the viewer opt in
+        by adding the JSON boolean dragErrorsOnly:true to each drag action's
+        body for the whole gesture. START, MOVE and END are sent in order
+        without awaiting results during ordinary touch interaction. A viewer may
+        omit dragErrorsOnly on END to confirm release before changing layout or
+        transport. Successful and superseded errors-only drag stages do not
+        publish a result object or advance the results group number. A failed
+        gesture releases its owned touches, ignores already queued follow-up
+        stages for that gesture, and sends a dragError object with instanceId,
+        dragId, requestId, httpStatus and body. An END for a previously owned
+        drag that has already released its touches is silent. Other actions and
+        HTTP/WSS retain their results.
+        Catalog control.dragMoveTrack may advertise `drag-moves` in the same
+        per-session commands namespace. For errors-only drags, ordinary MOVE
+        snapshots with unchanged pointer IDs may use this MoQ Object Datagram
+        track. Each datagram contains one object (Object ID 0), with an
+        independent increasing Group ID and UTF-8 JSON {afterCommandSeq, body}.
+        body is the same drag MOVE action body, including instanceId,
+        requestId, absolute coordinates, and dragErrorsOnly:true.
+        If Catalog control.dragMoveActionAnchor is true, afterCommandSeq is the
+        sequence of the last reliable action sent before this movement; ping,
+        clock and video feedback do not advance it. Older clients may reference
+        a later non-action command that the device has already received.
+        Without this capability, clients reference the last reliable command.
+        Receivers drop datagrams outside the current reliable
+        position, old or duplicate objects, and moves outside the owned
+        gesture and current screen/pointer set. They keep at most the latest
+        pending datagram and do not fetch missing ones. START, changes in
+        pointers, the final position before lifting, and END remain on the
+        reliable commands track. A final reliable MOVE following a datagram may
+        add beforeLift:true with boundary:true. This skips the stationary wait
+        only when every pointer ID and pixel position matches the device's
+        completed segment; otherwise the MOVE still executes before the lift.
+        A datagram payload is limited to 1000 bytes;
+        use the reliable track if the move track is unavailable or the
+        message exceeds this limit.
+        The bundled browser can FETCH a missing results group. The publisher uses a 3-second
         results read budget and shared cache idle expiry, subject to byte pressure.
         The video track keeps its 500-ms read budget. An unrecovered gap closes
         the control session and releases its drags. Await the application result
-        and never replay an unconfirmed action across transports. The bundled
-        viewer coalesces cumulative videoConsumed feedback over 16 ms while
+        when one is expected. Never replay an unconfirmed action across transports.
+        The bundled viewer coalesces cumulative videoConsumed feedback over 16 ms while
         sending actions immediately. At 350 ms or 16 pending frames the server
         finishes the GOP and pauses new media while already-sent data drains;
         returned credit resumes video from a fresh IDR. It still closes the

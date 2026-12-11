@@ -103,9 +103,19 @@ export async function connectScreen({signal}) {
   const closed=new Promise(resolve=>ended=resolve);
   const session={
     closed, catalogs:()=>new Promise(()=>{}),
-    readResults(fn) {results=fn;fn({type:'ready',version:1,instanceId:'instance-a'});return new Promise(()=>{});},
+    readResults(fn) {
+      results=fn;
+      fn({type:'ready',version:1,instanceId:'instance-a',...(fixture.dragErrorsOnly && {dragErrorsOnly:true})});
+      return new Promise(()=>{});
+    },
     readVideo(fn) {accept=fn;return new Promise(()=>{});},
     send(message) {fixture.messages.push(message);},
+    sendMove(body) {
+      if (!fixture.moveTrack) return false;
+      fixture.messages.push({type:'datagram',path:'/api/v1/actions/drag',body});
+      return true;
+    },
+    reply(message) {results({...message,instanceId:'instance-a'});},
     requestKey() {
       fixture.keys++;key=true;
       if(fixture.resumeOnKey) setTimeout(()=>{if(!stopped) fixture.pause=false;},fixture.keyDelayMs||0);
@@ -174,10 +184,12 @@ class WebVideoRecoveryTest(unittest.TestCase):
           !document.querySelector('#screenVideo').hidden &&
           document.querySelector('#screenMode').value==='video'""", arg=count)
 
-    def start_moq(self, connect_delay_ms=0, hang=False, wait_picture=True):
+    def start_moq(self, connect_delay_ms=0, hang=False, wait_picture=True, drag_errors_only=False, move_track=False):
         self.page.evaluate("""options=>window.moqFixture={attempts:0,sessions:[],messages:[],keys:0,
-          pause:false,delayMs:0,connectDelayMs:options.delay,hang:options.hang}""",
-                           {"delay": connect_delay_ms, "hang": hang})
+          pause:false,delayMs:0,connectDelayMs:options.delay,hang:options.hang,
+          dragErrorsOnly:options.dragErrorsOnly,moveTrack:options.moveTrack}""",
+                           {"delay": connect_delay_ms, "hang": hang, "dragErrorsOnly": drag_errors_only,
+                            "moveTrack": move_track})
         self.page.route("**/moq.js", lambda route: route.fulfill(body=MOQ_FIXTURE,
                                                               content_type="application/javascript"))
         self.page.route("**/api/v1/moq/ticket", lambda route: route.fulfill(
@@ -186,6 +198,120 @@ class WebVideoRecoveryTest(unittest.TestCase):
         if wait_picture:
             self.page.wait_for_function("""()=>moqFixture.sessions.length===1 &&
               !document.querySelector('#screenVideo').hidden && document.querySelector('#transportStatus').textContent.includes('MoQ')""")
+
+    def touch_moq(self, kind, points):
+        if not hasattr(self, "moq_touch_cdp"):
+            self.moq_touch_cdp = self.context.new_cdp_session(self.page)
+            self.moq_touch_rect = self.page.locator("#screenVideo").bounding_box()
+        rect = self.moq_touch_rect
+        self.moq_touch_cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [
+            {"id": id_, "x": rect["x"] + rect["width"] * x, "y": rect["y"] + rect["height"] * .5}
+            for id_, x in points]})
+
+    def moq_drags(self):
+        return self.page.evaluate("moqFixture.messages.filter(m=>m.path==='/api/v1/actions/drag').map(m=>m.body)")
+
+    def test_moq_move_track_keeps_multitouch_edges_and_final_datagram_target_reliable(self):
+        self.start_moq(drag_errors_only=True, move_track=True)
+        self.touch_moq("touchStart", [(1, .3)])
+        self.touch_moq("touchStart", [(1, .3), (2, .7)])
+        self.touch_moq("touchMove", [(1, .35), (2, .75)])
+        self.page.wait_for_function("()=>moqFixture.messages.some(m=>m.type==='datagram' && m.body.pointers.length===2)")
+        self.touch_moq("touchEnd", [(2, .75)])
+        self.touch_moq("touchMove", [(1, .55)])
+        self.page.wait_for_function("()=>moqFixture.messages.some(m=>m.type==='datagram' && m.body.pointers[0].point.x>.5)")
+        self.touch_moq("touchEnd", [])
+        self.page.wait_for_function("document.querySelector('#dragStatus').textContent === '未开始'")
+        reliable, datagrams = self.page.evaluate("""()=>['action','datagram'].map(type=>
+          moqFixture.messages.filter(m=>m.type===type && m.path==='/api/v1/actions/drag').map(m=>m.body))""")
+        self.assertEqual(["start", "move", "move", "move", "move", "end"], [body["phase"] for body in reliable])
+        self.assertEqual([1, 2, 2, 1, 1], [len(body["pointers"]) for body in reliable[:-1]])
+        self.assertTrue(all(body["boundary"] for body in reliable[1:-1]))
+        self.assertTrue(all(body["phase"] == "move" and not body["boundary"] for body in datagrams))
+        self.assertEqual(datagrams[-1]["pointers"], reliable[-2]["pointers"])
+        self.assertEqual([reliable[2], reliable[4]], [body for body in reliable if body.get("beforeLift") is True])
+        self.assertTrue(all("beforeLift" not in body for body in datagrams))
+        self.assertEqual([], web_multitouch.Fixture.http_actions)
+
+    def test_moq_drag_sends_all_phases_and_finger_edges_without_success_results(self):
+        self.start_moq(drag_errors_only=True)
+        self.touch_moq("touchStart", [(1, .3)])
+        self.touch_moq("touchStart", [(1, .3), (2, .7)])
+        self.touch_moq("touchEnd", [(2, .7)])
+        self.touch_moq("touchMove", [(1, .55)])
+        self.touch_moq("touchEnd", [])
+        self.touch_moq("touchStart", [(3, .4)])
+        self.touch_moq("touchEnd", [])
+        self.page.wait_for_function("document.querySelector('#dragStatus').textContent === '未开始'")
+        drags = self.moq_drags()
+        self.assertTrue(all(body.get("dragErrorsOnly") is True for body in drags))
+        self.assertTrue(all("beforeLift" not in body for body in drags))
+        id1, id2 = drags[0]["dragId"], drags[-1]["dragId"]
+        self.assertNotEqual(id1, id2)
+        first = [body for body in drags if body["dragId"] == id1]
+        self.assertEqual(["start", "move", "move", "move", "end"], [body["phase"] for body in first])
+        self.assertEqual([1, 2, 1, 1], [len(body["pointers"]) for body in first[:-1]])
+        self.assertTrue(first[1]["boundary"] and first[2]["boundary"])
+        self.assertAlmostEqual(.55, first[-2]["pointers"][0]["point"]["x"], delta=.01)
+        self.assertEqual(["start", "end"], [body["phase"] for body in drags if body["dragId"] == id2])
+        self.assertEqual([], web_multitouch.Fixture.http_actions)
+
+    def test_moq_drag_error_only_clears_the_matching_gesture(self):
+        self.start_moq(drag_errors_only=True)
+        self.touch_moq("touchStart", [(1, .3)])
+        self.touch_moq("touchEnd", [])
+        self.touch_moq("touchStart", [(2, .4)])
+        old, current = self.moq_drags()[0], self.moq_drags()[-1]
+        for body in (old, current):
+            self.page.evaluate("""body=>moqFixture.sessions.at(-1).reply({type:'dragError',
+              dragId:body.dragId, requestId:body.requestId, httpStatus:409,
+              body:{code:'stale_screen',detail:'测试：屏幕已变化'}})""", body)
+            self.assertEqual("按住中" if body == old else "未开始", self.page.locator("#dragStatus").text_content())
+        self.assertIn("测试：屏幕已变化", self.page.locator("#errorMessage").text_content())
+        self.touch_moq("touchEnd", [])
+        self.assertEqual(["start", "end", "start"], [body["phase"] for body in self.moq_drags()])
+        self.assertEqual([], web_multitouch.Fixture.http_actions)
+
+    def test_moq_drag_disconnect_does_not_replay_or_send_http_release(self):
+        self.start_moq(drag_errors_only=True)
+        self.touch_moq("touchStart", [(1, .3)])
+        self.page.evaluate("moqFixture.sessions.at(-1).fail()")
+        self.page.wait_for_function("""()=>moqFixture.attempts===2 &&
+          document.querySelector('#dragStatus').textContent==='未开始' &&
+          !document.querySelector('#screenVideo').hidden""")
+        self.touch_moq("touchEnd", [])
+        self.assertEqual(["start"], [body["phase"] for body in self.moq_drags()])
+        self.assertEqual([], web_multitouch.Fixture.http_actions)
+
+    def test_moq_panel_waits_for_confirmed_release(self):
+        self.start_moq(drag_errors_only=True, move_track=True)
+        self.touch_moq("touchStart", [(1, .3)])
+        self.page.locator("#openPanel").click()
+        self.page.wait_for_function("()=>moqFixture.messages.some(m=>m.body?.phase==='end')")
+        end = self.moq_drags()[-1]
+        self.assertFalse(end.get("dragErrorsOnly"))
+        self.assertFalse(self.page.locator("#controlPanel").is_visible())
+        self.page.evaluate("""end=>moqFixture.sessions.at(-1).reply({type:'result',
+          requestId:end.requestId, httpStatus:200, body:{}})""", end)
+        self.page.wait_for_selector("#controlPanel[open]")
+        self.touch_moq("touchEnd", [])
+        self.assertEqual(["start", "end"], [body["phase"] for body in self.moq_drags()])
+
+    def test_legacy_moq_drag_still_waits_for_results(self):
+        self.start_moq()
+        self.touch_moq("touchStart", [(1, .3)])
+        self.touch_moq("touchEnd", [])
+        start, = self.moq_drags()
+        self.assertEqual("start", start["phase"])
+        self.assertNotIn("dragErrorsOnly", start)
+        self.page.evaluate("""start=>moqFixture.sessions.at(-1).reply({type:'result',
+          requestId:start.requestId, httpStatus:200, body:{drag:{pointers:start.pointers}}})""", start)
+        self.page.wait_for_function("()=>moqFixture.messages.some(m=>m.body?.phase==='end')")
+        end = self.moq_drags()[-1]
+        self.assertEqual("正在松开", self.page.locator("#dragStatus").text_content())
+        self.page.evaluate("""end=>moqFixture.sessions.at(-1).reply({type:'result',
+          requestId:end.requestId, httpStatus:200, body:{}})""", end)
+        self.page.wait_for_function("document.querySelector('#dragStatus').textContent === '未开始'")
 
     def test_moq_slow_first_connection_keeps_existing_dial_budget(self):
         self.start_moq(connect_delay_ms=2600)

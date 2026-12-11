@@ -5,6 +5,7 @@ const VERSION = "moq-transport-22";
 const text = new TextDecoder("utf-8", { fatal: true });
 const json = new TextEncoder();
 const empty = new Uint8Array();
+const MAX_MOVE_DATAGRAM = 1000;
 const controlRange = {ranges: [{start: 0n, order: "ascending", priority: 32}]};
 
 function closeError(reason) {
@@ -98,9 +99,11 @@ export async function connectScreen(options) {
     const feedback = control.videoFeedbackTrack &&
       route.broadcast.createDatagrams(control.videoFeedbackTrack, {priority: 32});
     if (control.videoFeedbackTrack && !feedback) throw new Error("MoQ 无法发布视频确认轨道");
+    const moves = control.dragMoveTrack === "drag-moves" &&
+      route.broadcast.createDatagrams(control.dragMoveTrack, {priority: 32});
     const results = stream.broadcast.track(control.resultsTrack).subscribe(controlRange).ordered();
     const video = stream.broadcast.track("video").subscribe().ordered();
-    let seq = 1, feedbackSeq = 0;
+    let seq = 1, actionSeq = 0, feedbackSeq = 0, moveSeq = 0;
     let stopped = false, feedbackTimer, consumed = -1n, sent = -1n;
     let failed;
     const localFailure = new Promise((resolve) => { failed = resolve; });
@@ -120,6 +123,7 @@ export async function connectScreen(options) {
       }));
       if (payload.byteLength > 16 * 1024) throw new Error("MoQ 控制消息过大");
       commands.writeFrame({timestamp: Time.Timestamp.unscaled(seq), payload});
+      if (message.type === "action") actionSeq = seq;
       options.diagnostic?.({phase: "command", peerId: control.controlSessionId, seq, commandType: message.type,
         ...(message.type === "videoConsumed" ? {feedbackSeq: seq, feedbackTimestampUs: String(message.timestampUs)} : {})});
       seq++;
@@ -153,6 +157,15 @@ export async function connectScreen(options) {
       close,
       closed,
       catalogs,
+      sendMove(body) {
+        if (stopped || !moves || moves.priority.peek() === undefined) return false;
+        // Only reliable actions fence movement on servers that advertise support.
+        const afterCommandSeq = control.dragMoveActionAnchor === true ? actionSeq : seq - 1;
+        const payload = json.encode(JSON.stringify({afterCommandSeq, body}));
+        if (payload.byteLength > MAX_MOVE_DATAGRAM) return false;
+        moves.write({timestamp: Time.Timestamp.unscaled(++moveSeq), payload});
+        return true;
+      },
       send(message) {
         if (stopped) throw new Error("MoQ 控制连接已关闭");
         if (message.type !== "videoConsumed") return write(message);

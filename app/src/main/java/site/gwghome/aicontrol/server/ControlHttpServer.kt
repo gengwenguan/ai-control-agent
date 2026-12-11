@@ -889,10 +889,10 @@ class ControlHttpServer(
         )
     }
 
-    private fun dragResult(body: JSONObject): ApiResult {
+    private fun dragResult(body: JSONObject, immediateIfUnchanged: Boolean): ApiResult {
         body.requireStrictString("requestId")
         val requestId = requireRequestId(body)
-        val command = parseDrag(body)
+        val command = parseDrag(body, immediateIfUnchanged)
         val outcome = awaitAction(
             backend.drag(command),
             timeoutMs = command.durationMs + ACTION_TIMEOUT_MILLIS,
@@ -902,7 +902,7 @@ class ControlHttpServer(
         return actionResult(requestId, outcome)
     }
 
-    private fun parseDrag(body: JSONObject): DragCommand {
+    private fun parseDrag(body: JSONObject, immediateIfUnchanged: Boolean = false): DragCommand {
             requireGestureSupport(continuous = true)
             val dragId = body.requireStrictString("dragId")
             if (!REQUEST_ID_REGEX.matches(dragId)) {
@@ -967,7 +967,7 @@ class ControlHttpServer(
             } else {
                 200L
             }
-            return DragCommand(dragId, phase, pointers, frame, duration) {
+            return DragCommand(dragId, phase, pointers, frame, duration, immediateIfUnchanged) {
                 val current = frameStore.status()
                 current.projectionActive && current.screenEpoch == frame?.screenEpoch
             }
@@ -1105,10 +1105,10 @@ class ControlHttpServer(
             }, boundary = boundary)
     }
 
-    internal fun executeAction(path: String, body: JSONObject): ApiResult = when (path) {
+    internal fun executeAction(path: String, body: JSONObject, immediateIfUnchanged: Boolean = false): ApiResult = when (path) {
         "/api/v1/actions/tap" -> tapResult(body)
         "/api/v1/actions/swipe" -> swipeResult(body)
-        "/api/v1/actions/drag" -> dragResult(body)
+        "/api/v1/actions/drag" -> dragResult(body, immediateIfUnchanged)
         "/api/v1/actions/global" -> globalActionResult(body)
         "/api/v1/actions/unlock" -> unlockResult(body)
         "/api/v1/actions/text" -> textInputResult(body)

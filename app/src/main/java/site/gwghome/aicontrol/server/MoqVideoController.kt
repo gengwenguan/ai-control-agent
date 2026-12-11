@@ -91,8 +91,9 @@ internal class MoqVideoController(
                     when (event.getString("type")) {
                         "opened" -> controls[id] = ControlSession(instanceId, server, backend, { text ->
                             check(MoqNative.result(handle, id, text.toByteArray(Charsets.UTF_8)))
-                        }, { MoqNative.closePeer(handle, id) }).also { it.start() }
+                        }, { MoqNative.closePeer(handle, id) }, dragErrorsOnly = true).also { it.start() }
                         "command" -> controls[id]?.receive(event.getString("message"))
+                        "dragMove" -> controls[id]?.receiveMove(event.getString("message"))
                         "video" -> if (event.getBoolean("active")) openVideo(id) else releaseVideo(id)
                         "keyFrame" -> source?.requestKeyFrame()
                         "closed" -> {

@@ -9,6 +9,8 @@
   const SWIPE_MODE_STORAGE_KEY = "phone-control-swipe-mode";
   const SCREEN_MODE_STORAGE_KEY = "phone-control-screen-mode";
   const DRAG_DURATION_MS = 32;
+  const DRAG_IDLE_MS = 30000;
+  const DRAG_PATH = "/api/v1/actions/drag";
   const VIDEO_MAX_DELAY_MS = 250;
   const VIDEO_STALE_MS = 1000;
   const MOQ_KEY_TIMEOUT_MS = 2000;
@@ -310,6 +312,7 @@
       pending.reject(error);
     }
     control.pending.clear();
+    if (state.drag?.control === control) clearDrag(state.drag, error.message);
     control.transport.close(error);
     renderViewerStatus();
   }
@@ -357,6 +360,7 @@
     if (message.type === "ready" && message.version === 1 && !control.ready) {
       control.ready = true;
       control.clockSync = message.clockSync === true;
+      control.dragErrorsOnly = transport.type === "moq" && message.dragErrorsOnly === true;
       control.clockBurst = control.clockSync ? 4 : 0;
       window.clearTimeout(control.openTimer);
       control.heartbeat = window.setInterval(() => {
@@ -374,6 +378,12 @@
       control.clockPending = null;
       calibrateClock(message, pending.startedAt, receivedAt, transport.type);
       if (control.clockBurst > 0) control.clockTimer = window.setTimeout(() => probeClock(control), 75);
+    } else if (message.type === "dragError" && control.dragErrorsOnly) {
+      if (message.dragId !== control.lastDragId) return;
+      const notice = message.body?.detail || "拖动失败，请观察画面后重新操作";
+      const drag = state.drag;
+      if (drag?.control === control && drag.id === message.dragId) clearDrag(drag, notice);
+      else if (!drag) setError(notice, "action");
     } else if (message.type === "result") {
       const pending = control.pending.get(message.requestId);
       if (!pending) return;
@@ -401,7 +411,7 @@
 
   function probeClock(control) {
     if (state.control !== control || !control.ready || !control.clockSync || document.hidden ||
-        control.clockPending || control.pending.size || control.transport.busy() ||
+        state.drag?.control === control || control.clockPending || control.pending.size || control.transport.busy() ||
         !control.transport.isOpen()) return false;
     const id = requestId();
     const pending = {id, startedAt: performance.now()};
@@ -719,10 +729,14 @@
       renderDragControls();
       const drag = state.drag;
       if (drag && !controlReady) {
-        clearDrag(drag, "控制服务已断开，拖动已结束");
+        if (drag.control) requestDragEnd(true);
+        else clearDrag(drag, "控制服务已断开，拖动已结束");
       } else if (drag && (!captureReady || screenNeedsUnlock() || status.capture.screenEpoch !== drag.screenEpoch)) {
         requestDragEnd(true);
-      } else if (drag && drag.started && !drag.busy && !drag.inFlight) {
+      } else if (drag?.control) {
+        if (performance.now() - drag.lastSentAt >= DRAG_IDLE_MS) requestDragEnd(true);
+        else if (!drag.busy && performance.now() - drag.startedAt >= DRAG_IDLE_MS) await observeDrag(drag);
+      } else if (drag?.started && !drag.busy && !drag.inFlight) {
         await observeDrag(drag);
       }
       elements.captureStatus.textContent = captureReady
@@ -1308,13 +1322,13 @@
     });
   }
 
-  function queueDragSnapshot(drag, boundary = false) {
+  function queueDragSnapshot(drag, boundary = false, beforeLift = false) {
     const pointers = [...drag.localPointers].map(([id, point]) => ({id, point: {...point}}));
     if (!pointers.length) return;
     const last = drag.pending.at(-1);
-    // Coalesce movement, but never discard a press/release between responses.
+    // Coalesce movement without discarding a press, a lift or its final target.
     if (last && !last.boundary && !boundary) last.pointers = pointers;
-    else drag.pending.push({pointers, boundary});
+    else drag.pending.push({pointers, boundary, beforeLift});
     if (drag.live && !boundary) {
       if (!drag.moveRaf) drag.moveRaf = window.requestAnimationFrame(() => {
         drag.moveRaf = null;
@@ -1323,7 +1337,7 @@
     } else void pumpDrag(drag);
   }
 
-  async function postDrag(drag, phase, pointers = null, boundary = false) {
+  function dragBody(drag, phase, pointers, boundary) {
     if (drag.instanceId !== state.instanceId) throw serviceRestartedError();
     const body = {
       requestId: requestId(),
@@ -1340,7 +1354,76 @@
       else body.point = pointers[0].point;
       if (phase === "move") Object.assign(body, {durationMs: DRAG_DURATION_MS, boundary});
     }
-    const response = await apiFetch("/api/v1/actions/drag", {
+    return body;
+  }
+
+  function pumpMoqDrag(drag) {
+    const control = drag.control;
+    const send = (phase, pointers, boundary, beforeLift) => {
+      const body = dragBody(drag, phase, pointers, boundary);
+      Object.assign(body, {instanceId: drag.instanceId, dragErrorsOnly: true});
+      if (beforeLift && drag.lastMoveWasDatagram) body.beforeLift = true;
+      drag.lastMoveWasDatagram = phase === "move" && !boundary && control.transport.sendMove(body);
+      if (!drag.lastMoveWasDatagram) {
+        control.transport.send({type: "action", requestId: body.requestId, path: DRAG_PATH, body});
+      }
+      drag.lastSentAt = performance.now();
+    };
+    try {
+      if (state.control !== control || !control.transport.isOpen()) throw new Error("MoQ 控制连接已断开");
+      if (!drag.started) {
+        send("start", drag.startPointers);
+        control.lastDragId = drag.id;
+        drag.lastSentPointers = drag.startPointers;
+        drag.started = true;
+        drag.startedAt = drag.lastSentAt;
+        renderDragControls();
+      }
+      if (!drag.skipPendingMove) {
+        for (const {pointers, boundary, beforeLift} of drag.pending) {
+          // A matching final position still has to be sent reliably after a datagram.
+          if ((!boundary || !drag.lastMoveWasDatagram) &&
+              sameDragPointers(drag, drag.lastSentPointers, pointers)) continue;
+          send("move", pointers, boundary, beforeLift);
+          drag.lastSentPointers = pointers;
+        }
+      }
+      drag.pending.length = 0;
+      if (drag.wantEnd) {
+        if (drag.releaseWaiter) {
+          // A layout change can close the transport. Confirm this release first.
+          drag.busy = true;
+          const body = {...dragBody(drag, "end"), instanceId: drag.instanceId};
+          void sendControlAction(DRAG_PATH, body, 8000).then(async (response) => {
+            if (!response.ok) {
+              const result = await response.json();
+              if (result.code !== "drag_not_active") {
+                throw new Error(result.detail || `HTTP ${response.status}`);
+              }
+            }
+            clearDrag(drag, "", true);
+          }).catch((error) => {
+            if (state.drag !== drag) return;
+            drag.releaseFailed = true;
+            setError(error.message, "action");
+          }).finally(() => {
+            drag.busy = false;
+            if (state.drag === drag) renderDragControls();
+          });
+        } else {
+          send("end");
+          clearDrag(drag, "", true);
+        }
+      }
+    } catch (error) {
+      if (state.control === control) stopControl(error);
+      else clearDrag(drag, error.message);
+    }
+  }
+
+  async function postDrag(drag, phase, pointers = null, boundary = false) {
+    const body = dragBody(drag, phase, pointers, boundary);
+    const response = await apiFetch(DRAG_PATH, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(body),
@@ -1372,6 +1455,10 @@
 
   async function pumpDrag(drag) {
     if (state.drag !== drag || drag.busy || drag.recovering || drag.releaseFailed || drag.exitRelease) {
+      return;
+    }
+    if (drag.control) {
+      pumpMoqDrag(drag);
       return;
     }
     drag.busy = true;
@@ -1499,6 +1586,10 @@
   function releaseDragOnExit() {
     const drag = state.drag;
     if (!drag || drag.exitRelease) return;
+    if (drag.control) {
+      requestDragEnd(true);
+      return;
+    }
     clearLocalPointer();
     drag.wantEnd = true;
     drag.skipPendingMove = true;
@@ -1612,6 +1703,7 @@
     showTouchMarker(point, true);
     setError("", "action");
     if (state.swipeMode === "drag") {
+      const control = state.control?.dragErrorsOnly && state.control.transport.isOpen() ? state.control : null;
       const drag = {
         instanceId: state.instanceId,
         id: requestId(),
@@ -1632,7 +1724,8 @@
         skipPendingMove: false,
         releaseFailed: false,
         exitRelease: false,
-        live: false,
+        control,
+        live: Boolean(control),
         inFlight: 0,
         sequence: 0,
         ackSequence: 0,
@@ -1687,7 +1780,8 @@
       event.preventDefault();
       const end = normalizedPoint(event, true, drag.rect);
       drag.localPointers.set(event.pointerId, end);
-      queueDragSnapshot(drag, true);
+      queueDragSnapshot(drag, true, true);
+      if (state.drag !== drag) return;
       drag.localPointers.delete(event.pointerId);
       if (elements.screenShell.hasPointerCapture(event.pointerId)) {
         elements.screenShell.releasePointerCapture(event.pointerId);
@@ -1766,8 +1860,8 @@
       }
       else scheduleNextFramePoll(0);
     } else {
-      stopVideo();
       releaseDragOnExit();
+      stopVideo();
       stopControl();
       clearLocalPointer();
       elements.touchMarker.dataset.visible = "false";
@@ -1924,8 +2018,8 @@
   });
 
   window.addEventListener("beforeunload", () => {
-    stopVideo();
     releaseDragOnExit();
+    stopVideo();
     stopFrameTimer();
     window.clearTimeout(state.configTimer);
     window.clearTimeout(state.touchMarkerTimer);
@@ -2168,6 +2262,7 @@
       isOpen: () => Boolean(session) && !dial.signal.aborted,
       busy: () => false,
       send: (message) => session.send(message),
+      sendMove: (body) => session.sendMove?.(body) ?? false,
       close: (error) => { video.close(); queueMicrotask(() => fail(error)); },
     }, state.moqRecoveryDeadline
       ? Math.max(0, state.moqRecoveryDeadline - performance.now()) : VIDEO_FRAME_TIMEOUT_MS);

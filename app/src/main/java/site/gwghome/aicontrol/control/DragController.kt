@@ -19,6 +19,7 @@ data class DragCommand(
     val pointers: List<DragPointer> = emptyList(),
     val frame: FrameReference? = null,
     val durationMs: Long = 200,
+    val immediateIfUnchanged: Boolean = false,
     val screenIsCurrent: () -> Boolean = { true },
 )
 
@@ -134,16 +135,22 @@ class DragController(
         if (command.phase == DragPhase.MOVE && target.associateBy { it.id } == active.pointers.associateBy { it.id }) {
             // Android 9 rejects a stationary continuation because it generates no
             // MotionEvents. Keep the original stroke and renew the lease locally.
-            active.executing = true
-            publish(active, "holding", duration)
-            handler.postDelayed({
+            fun finishHold() {
                 if (session === active) {
                     active.executing = false
                     active.idleDeadline = SystemClock.uptimeMillis() + IDLE_TIMEOUT_MS
                     publish(active, "holding")
                     complete(ActionOutcome(ActionResultCode.COMPLETED, "继续保持按住", drag = info))
                 }
-            }, duration)
+            }
+            if (command.immediateIfUnchanged) {
+                // A reliable position before lift only confirms a target already injected.
+                finishHold()
+            } else {
+                active.executing = true
+                publish(active, "holding", duration)
+                handler.postDelayed(::finishHold, duration)
+            }
             return
         }
         if (command.phase == DragPhase.MOVE && DragGesture.requiresReleaseBeforeAdd(active.pointers, target)) {
