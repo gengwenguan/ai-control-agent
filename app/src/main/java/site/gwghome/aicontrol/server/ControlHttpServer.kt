@@ -80,6 +80,10 @@ class ControlHttpServer(
     private val completedActions = LinkedHashMap<String, ApiResult>()
     private val instanceId = UUID.randomUUID().toString()
     private val connectionSocket = ThreadLocal<Socket>()
+    internal val diagnostics = WebDiagnostics(java.io.File(appContext.filesDir, "web-diagnostics"))
+    internal val moq = MoqVideoController(instanceId, this, backend) {
+        videoStream?.invoke()?.takeIf { !profile.isTv && frameStore.status().projectionActive }
+    }
 
     internal fun executeConnection(socket: Socket, input: InputStream, temporary: TempFileManager) {
         connectionSocket.set(socket)
@@ -90,6 +94,11 @@ class ControlHttpServer(
             connectionSocket.remove()
         }
     }
+
+    // NanoWSD disables gzip by default. Opt in only for the MoQ module;
+    // WebSocket upgrades and the other response types retain that default.
+    override fun useGzipWhenAccepted(response: Response): Boolean =
+        response.status == Response.Status.OK && response.mimeType == "text/javascript; charset=utf-8"
 
     override fun openWebSocket(handshake: IHTTPSession): WebSocket =
         if (handshake.uri == "/api/v1/control") {
@@ -166,6 +175,12 @@ class ControlHttpServer(
         if (session.method == Method.GET && path == "/app.js") {
             return assetResponse("web/app.js", "application/javascript; charset=utf-8")
         }
+        if (session.method == Method.GET && path == "/diagnostics.js") {
+            return assetResponse("web/diagnostics.js", "application/javascript; charset=utf-8")
+        }
+        if (session.method == Method.GET && path == "/moq.js" && BuildConfig.MOQ_ENABLED) {
+            return assetResponse("moq.js", "text/javascript; charset=utf-8")
+        }
         if (session.method == Method.GET && path == "/api/v1/health") {
             return jsonResponse(
                 Response.Status.OK,
@@ -178,6 +193,8 @@ class ControlHttpServer(
 
         return when {
             session.method == Method.GET && path == "/api/v1/status" -> statusResponse()
+            session.method == Method.POST && path == MoqVideoController.TICKET_PATH -> moqTicket(session)
+            path == WebDiagnostics.PATH && session.method in setOf(Method.GET, Method.POST) -> webDiagnostics(session)
             session.method == Method.GET && path == GUIDE_PATH -> guideResponse()
             session.method == Method.GET && path == "/api/v1/apps" -> appsResponse(session)
             session.method == Method.GET && path == "/api/v1/ui" -> uiResponse()
@@ -202,6 +219,36 @@ class ControlHttpServer(
             else -> problemResponse(
                 ApiProblem(Response.Status.NOT_FOUND, "not_found", "接口不存在"),
             )
+        }
+    }
+
+    private fun moqTicket(session: IHTTPSession): Response {
+        val host = session.headers["host"]
+        val origin = session.headers["origin"]
+        if (connectionSocket.get() !is javax.net.ssl.SSLSocket || host == null || origin != "https://$host") {
+            throw ApiProblem(Response.Status.FORBIDDEN, "invalid_origin", "MoQ 连接凭据仅接受同源 HTTPS 请求")
+        }
+        if (!profile.isTv && videoStream?.invoke() != null && frameStore.status().projectionActive) {
+            moq.issue(origin, host)?.let { return jsonResponse(Response.Status.OK, it) }
+        }
+        throw ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "moq_unavailable", "MoQ 暂不可用")
+    }
+
+    private fun webDiagnostics(session: IHTTPSession): Response {
+        if (session.method == Method.POST &&
+            (connectionSocket.get() !is javax.net.ssl.SSLSocket ||
+                session.headers["origin"] != "https://${session.headers["host"]}")) {
+            throw ApiProblem(Response.Status.FORBIDDEN, "invalid_origin", "诊断上传仅接受同源 HTTPS 请求")
+        }
+        return try {
+            val body = if (session.method == Method.POST) {
+                diagnostics.accept(readJsonBody(session), instanceId, BuildConfig.VERSION_NAME)
+            } else {
+                diagnostics.query(session.parameters["sessionId"]?.firstOrNull(), session.parameters["peerId"]?.firstOrNull())
+            }
+            jsonResponse(Response.Status.OK, body)
+        } catch (_: IllegalArgumentException) {
+            throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_diagnostics", "诊断批次格式无效")
         }
     }
 
@@ -235,6 +282,8 @@ class ControlHttpServer(
         return JSONObject()
             .put("service", SERVICE_NAME)
             .put("instanceId", instanceId)
+            .put("app", JSONObject().put("versionName", BuildConfig.VERSION_NAME).put("versionCode", BuildConfig.VERSION_CODE))
+            .put("diagnostics", JSONObject().put("web", WebDiagnostics.PATH).put("intervalMs", 30_000).put("retentionHours", 48))
             .put("controlBackend", backend.name)
             .put("controlConnected", backend.isConnected)
             .put("deviceType", profile.type)
@@ -274,6 +323,7 @@ class ControlHttpServer(
                 .put("subscribers", videoStream?.invoke()?.subscriberCount ?: 0)
                 .put("url", "/api/v1/screen/video").put("transport", "wss")
                 .put("codec", "h264").put("maxFps", 30).put("maxDimension", 1280))
+            .put("moq", moq.status(!profile.isTv && videoStream?.invoke() != null && capture.projectionActive))
             .put("audio", JSONObject()
                 .put("available", audioUnavailableReason() == null)
                 .put("reason", audioUnavailableReason() ?: JSONObject.NULL)
@@ -1220,7 +1270,7 @@ class ControlHttpServer(
             html.toByteArray(Charsets.UTF_8),
             "text/html; charset=utf-8",
             contentSecurityPolicy = "default-src 'self'; " +
-                "script-src 'nonce-$WEB_ASSET_NONCE'; " +
+                "script-src 'nonce-$WEB_ASSET_NONCE' 'strict-dynamic'; " +
                 "style-src 'nonce-$WEB_ASSET_NONCE'; " +
                 "img-src 'self' blob:; connect-src 'self'; base-uri 'none'; " +
                 "frame-ancestors 'none'",

@@ -16,6 +16,8 @@ class Handler(web_multitouch.Handler):
         if self.path == "/api/v1/status":
             status = json.loads(body)
             status["video"] = {"available": True, "active": True, "subscribers": 1}
+            status["moq"] = {"available": True, "protocolVersion": "moq-transport-22",
+                             "url": "/api/v1/moq", "namespace": f'ai-control/{status["instanceId"]}/screen'}
             body = json.dumps(status).encode()
         super().respond(body, mime, code, headers)
 
@@ -90,6 +92,46 @@ CanvasRenderingContext2D.prototype.drawImage=function(...args) {
 };
 """
 
+MOQ_FIXTURE = """
+export async function connectScreen({signal}) {
+  const fixture=window.moqFixture;
+  fixture.attempts++;
+  if(fixture.hang) return new Promise(()=>{});
+  if(fixture.connectDelayMs) await new Promise(resolve=>setTimeout(resolve,fixture.connectDelayMs));
+  signal.throwIfAborted();
+  let ended,accept,results,key=true,stopped=false;
+  const closed=new Promise(resolve=>ended=resolve);
+  const session={
+    closed, catalogs:()=>new Promise(()=>{}),
+    readResults(fn) {results=fn;fn({type:'ready',version:1,instanceId:'instance-a'});return new Promise(()=>{});},
+    readVideo(fn) {accept=fn;return new Promise(()=>{});},
+    send(message) {fixture.messages.push(message);},
+    requestKey() {
+      fixture.keys++;key=true;
+      if(fixture.resumeOnKey) setTimeout(()=>{if(!stopped) fixture.pause=false;},fixture.keyDelayMs||0);
+    },
+    close() {if(stopped)return;stopped=true;clearInterval(timer);ended(new Error('closed'));},
+    fail(reason='测试传输中断',retryable=true) {ended(Object.assign(new Error(reason),{retryable}));},
+  };
+  fixture.sessions.push(session);
+  signal.addEventListener('abort',()=>session.close(),{once:true});
+  const timer=setInterval(()=>{
+    if(!accept||stopped||fixture.pause)return;
+    const timestamp=1000000000+Math.round(performance.now()*1000);
+    const meta={type:'frame',version:1,instanceId:'instance-a',generation:'1',screenEpoch:'1',
+      codec:'avc1.42001e',sourceWidth:100,sourceHeight:100,width:64,height:64,
+      timestampUs:String(timestamp),keyFrame:key};
+    const header=new TextEncoder().encode(JSON.stringify(meta));
+    const packet=new Uint8Array(4+header.length+1);
+    new DataView(packet.buffer).setUint32(0,header.length);
+    packet.set(header,4);packet[packet.length-1]=1;
+    const first=key;key=false;
+    setTimeout(()=>{if(!stopped) void accept(packet,timestamp,first);},fixture.delayMs);
+  },33);
+  return session;
+}
+"""
+
 
 class WebVideoRecoveryTest(unittest.TestCase):
     @classmethod
@@ -132,6 +174,113 @@ class WebVideoRecoveryTest(unittest.TestCase):
           !document.querySelector('#screenVideo').hidden &&
           document.querySelector('#screenMode').value==='video'""", arg=count)
 
+    def start_moq(self, connect_delay_ms=0, hang=False, wait_picture=True):
+        self.page.evaluate("""options=>window.moqFixture={attempts:0,sessions:[],messages:[],keys:0,
+          pause:false,delayMs:0,connectDelayMs:options.delay,hang:options.hang}""",
+                           {"delay": connect_delay_ms, "hang": hang})
+        self.page.route("**/moq.js", lambda route: route.fulfill(body=MOQ_FIXTURE,
+                                                              content_type="application/javascript"))
+        self.page.route("**/api/v1/moq/ticket", lambda route: route.fulfill(
+            json={"ticket": "fixture-ticket", "instanceId": "instance-a"}))
+        web_restart.select_setting(self.page, "#screenMode", "moq")
+        if wait_picture:
+            self.page.wait_for_function("""()=>moqFixture.sessions.length===1 &&
+              !document.querySelector('#screenVideo').hidden && document.querySelector('#transportStatus').textContent.includes('MoQ')""")
+
+    def test_moq_slow_first_connection_keeps_existing_dial_budget(self):
+        self.start_moq(connect_delay_ms=2600)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+
+    def test_moq_first_connection_timeout_still_falls_back(self):
+        started = self.page.evaluate("performance.now()")
+        self.start_moq(hang=True, wait_picture=False)
+        self.recover(2)
+        elapsed = self.page.evaluate("performance.now()") - started
+        self.assertGreater(elapsed, 3500)
+        self.assertLess(elapsed, 4700)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+
+    def test_moq_changed_path_delay_restores_on_key_without_reconnect(self):
+        self.start_moq()
+        self.page.wait_for_function("()=>videoFixture.draws.length>15")
+        started = self.page.evaluate("moqFixture.delayMs=400;performance.now()")
+        self.page.wait_for_function("""t=>moqFixture.keys>0 &&
+          videoFixture.draws.at(-1).t>t+500 && !document.querySelector('#screenVideo').hidden""",
+                                   arg=started, timeout=2000)
+        self.page.wait_for_timeout(2300)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+        self.assertLess(self.page.evaluate("performance.now()-videoFixture.draws.at(-1).t"), 250)
+
+    def test_moq_reconnects_once_then_falls_back_without_replaying_actions(self):
+        self.start_moq()
+        self.page.evaluate("document.querySelector('[data-global-action=\"HOME\"]').click()")
+        self.page.wait_for_function("()=>moqFixture.messages.some(m=>m.type==='action')")
+        self.page.evaluate("moqFixture.sessions.at(-1).fail()")
+        self.page.wait_for_function("()=>moqFixture.attempts===2 && !document.querySelector('#screenVideo').hidden")
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+        self.assertEqual(1, self.page.evaluate("moqFixture.messages.filter(m=>m.type==='action').length"))
+        self.page.evaluate("moqFixture.sessions.at(-1).fail()")
+        self.recover(2)
+        self.assertEqual(2, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual([], web_multitouch.Fixture.actions)
+        self.assertEqual("moq", self.page.evaluate("localStorage.getItem('phone-control-screen-mode')"))
+
+    def test_moq_video_pause_requests_key_before_reconnecting(self):
+        self.start_moq()
+        self.page.evaluate("moqFixture.pause=true;moqFixture.resumeOnKey=true")
+        self.page.wait_for_function("()=>moqFixture.keys>0 && !document.querySelector('#screenVideo').hidden")
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+
+    def test_moq_keyframe_wait_starts_when_requested(self):
+        self.start_moq()
+        started = self.page.evaluate("""moqFixture.pause=true;moqFixture.resumeOnKey=true;
+          moqFixture.keyDelayMs=1300;performance.now()""")
+        self.page.wait_for_function("""t=>moqFixture.keys>0 && videoFixture.draws.at(-1).t>t+2000 &&
+          !document.querySelector('#screenVideo').hidden""", arg=started, timeout=3500)
+        elapsed = self.page.evaluate("performance.now()") - started
+        self.assertGreater(elapsed, 2000)
+        self.assertLess(elapsed, 3400)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+
+    def test_moq_reconnect_uses_remaining_total_budget(self):
+        self.start_moq()
+        started = self.page.evaluate("moqFixture.pause=true;moqFixture.hang=true;performance.now()")
+        self.recover(2)
+        elapsed = self.page.evaluate("performance.now()") - started
+        self.assertGreater(elapsed, 3500)
+        self.assertLess(elapsed, 4700)
+        self.assertEqual(2, self.page.evaluate("moqFixture.attempts"))
+
+    def test_moq_manual_jpeg_cancels_reconnect(self):
+        self.start_moq()
+        self.page.evaluate("moqFixture.sessions.at(-1).fail()")
+        web_restart.select_setting(self.page, "#screenMode", "jpeg")
+        self.page.wait_for_selector("#screenImage:visible")
+        self.page.wait_for_timeout(500)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("jpeg", self.page.locator("#screenMode").input_value())
+
+    def test_moq_protocol_failure_skips_retry(self):
+        self.start_moq()
+        self.page.evaluate("moqFixture.sessions.at(-1).fail('协议格式错误',false)")
+        self.recover(2)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+
+    def test_moq_hidden_page_closes_without_reporting_failure(self):
+        self.start_moq()
+        self.page.evaluate("""Object.defineProperty(document,'hidden',{configurable:true,value:true});
+          document.dispatchEvent(new Event('visibilitychange'));""")
+        self.page.wait_for_timeout(500)
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+        self.page.evaluate("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.wait_for_function("()=>moqFixture.attempts===2 && !document.querySelector('#screenVideo').hidden")
+        self.assertEqual("moq", self.page.locator("#screenMode").input_value())
+
     def test_disconnect_recovers_without_changing_manual_preference(self):
         self.page.evaluate("videoFixture.sockets.at(-1).close()")
         self.page.wait_for_function("() => document.querySelector('#screenShell').dataset.blocked==='true'")
@@ -139,6 +288,15 @@ class WebVideoRecoveryTest(unittest.TestCase):
         self.recover(2)
         self.assertEqual("true", self.page.locator("#connection").get_attribute("data-ready"))
         self.assertIsNone(self.page.evaluate("localStorage.getItem('phone-control-screen-mode')"))
+
+    def test_moq_failure_falls_back_to_wss_and_keeps_preference(self):
+        attempts = []
+        self.page.route("**/moq.js", lambda route: (attempts.append(route.request.url), route.abort()))
+        web_restart.select_setting(self.page, "#screenMode", "moq")
+        self.recover(2)
+        self.assertEqual(1, len(attempts))
+        self.assertEqual("moq", self.page.evaluate("localStorage.getItem('phone-control-screen-mode')"))
+        self.assertIn("WSS", self.page.locator("#modeNotice").inner_text())
 
     def test_manual_jpeg_cancels_pending_reconnect(self):
         self.page.evaluate("videoFixture.sockets.at(-1).close()")

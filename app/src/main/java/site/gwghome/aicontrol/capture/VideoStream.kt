@@ -22,13 +22,13 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
     private val clients = mutableSetOf<Subscription>()
     private var closed = false
     val active: Boolean get() = synchronized(this) { clients.isNotEmpty() && !closed }
-    val subscriberCount: Int get() = synchronized(this) { clients.size }
+    val subscriberCount: Int get() = synchronized(this) { clients.sumOf { it.viewers } }
     fun requestKeyFrame() = onKeyFrame()
 
     @Synchronized
     fun subscribe(disconnect: () -> Unit): Subscription {
         check(!closed) { "Screen projection stopped" }
-        check(clients.size < 8) { "Too many video viewers" }
+        check(subscriberCount < MAX_VIEWERS) { "Too many video viewers" }
         return Subscription(disconnect).also {
             clients.add(it)
             onActivity()
@@ -57,6 +57,8 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
         private val queue = ArrayBlockingQueue<VideoFrame>(3)
         private var waitingForKey = true
         private var generation = -1L
+        internal var viewers = 1
+            private set
         @Volatile var closed = false
             private set
 
@@ -80,6 +82,13 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
 
         fun next(): VideoFrame? = queue.poll(500, TimeUnit.MILLISECONDS)
 
+        /** Multiplexed transports share a queue but each remote viewer needs credit. */
+        fun setViewers(count: Int): Boolean = synchronized(this@VideoStream) {
+            if (closed || count < 1 || subscriberCount - viewers + count > MAX_VIEWERS) return false
+            viewers = count
+            true
+        }
+
         /** An expired AU breaks prediction just like queue overflow. */
         fun discardPendingFrames() {
             synchronized(this@VideoStream) {
@@ -99,6 +108,10 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
                 onActivity()
             }
         }
+    }
+
+    private companion object {
+        const val MAX_VIEWERS = 8
     }
 }
 

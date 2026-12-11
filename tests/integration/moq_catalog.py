@@ -1,0 +1,498 @@
+"""Exercise the pinned browser client against the Rust HTTP/3 fixture."""
+import hashlib
+import http.server
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+import tempfile
+import threading
+
+from playwright.sync_api import sync_playwright
+
+
+BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
+    const NativeTransport = WebTransport;
+    let refusedCreates = 0, failCreates = 0, admittedCreates = 0;
+    let holdCloses = 0, delayedCloses = 0, completedCloses = 0;
+    let holdWrites = 0, writeDelayMs = 0, delayedWrites = 0, releasedWrites = 0, fetchStreams = 0;
+    let fetchGate, heldFetch = false;
+    let dropFeedback = false, droppedFeedback = 0, repeatedFeedback = 0, lastDropped;
+    let resultProbe;
+    const resultText = new TextDecoder();
+    const subgroup = (bytes) => {
+        let offset = 0;
+        const read = () => {
+            const first = bytes[offset++];
+            if (first === undefined) throw new Error("short varint");
+            let mask = 0x80, length = 0;
+            while (first & mask) { length++; mask >>= 1; }
+            let value = BigInt(first & (mask - 1));
+            for (let i = 0; i < length; i++) value = (value << 8n) | BigInt(bytes[offset++]);
+            return value;
+        };
+        try {
+            // Draft-22 SUBGROUP_HEADER, including its priority bit.
+            const type = Number(read()) & ~0x40;
+            if ((type >= 0x10 && type <= 0x1f) || (type >= 0x30 && type <= 0x3f)) {
+                return {alias: read(), group: read()};
+            }
+        } catch { /* Incomplete first chunk. */ }
+    };
+    window.WebTransport = class extends NativeTransport {
+        constructor(...args) {
+            super(...args);
+            Object.defineProperty(this, "incomingUnidirectionalStreams", {
+                value: this.incomingUnidirectionalStreams.pipeThrough(new TransformStream({
+                    transform(stream, controller) {
+                        const probe = resultProbe;
+                        if (probe) {
+                            const getReader = stream.getReader.bind(stream);
+                            stream.getReader = () => {
+                                const reader = getReader(), read = reader.read.bind(reader);
+                                let first = true, header, body = "";
+                                reader.read = async () => {
+                                    const part = await read();
+                                    if (!part.value) return part;
+                                    if (first) {
+                                        first = false;
+                                        header = subgroup(part.value);
+                                        if (header && header.alias === probe.alias && header.group === probe.target) {
+                                            probe.heldAt = performance.now();
+                                            await probe.release.promise;
+                                            probe.released = true;
+                                        }
+                                    }
+                                    if (header && probe.alias === undefined && body.length < 256) {
+                                        body += resultText.decode(part.value);
+                                        if (body.includes('"requestId":"results-probe-arm"')) {
+                                            probe.alias = header.alias;
+                                            probe.target = header.group + 1n;
+                                        }
+                                    }
+                                    return part;
+                                };
+                                return reader;
+                            };
+                        }
+                        controller.enqueue(stream);
+                    },
+                })),
+            });
+            const intercept = (writable) => {
+                const getWriter = writable.getWriter.bind(writable);
+                writable.getWriter = () => {
+                    const writer = getWriter();
+                    const write = writer.write.bind(writer);
+                    writer.write = (bytes) => {
+                        if (dropFeedback) {
+                            const key = bytes.join(",");
+                            if (key !== lastDropped) {
+                                lastDropped = key;
+                                repeatedFeedback = 0;
+                            } else if (++repeatedFeedback === 2) {
+                                dropFeedback = false;
+                            }
+                            if (dropFeedback) {
+                                droppedFeedback++;
+                                return Promise.resolve();
+                            }
+                        }
+                        return write(bytes);
+                    };
+                    return writer;
+                };
+                return writable;
+            };
+            const datagrams = this.datagrams;
+            if (typeof datagrams.createWritable === "function") {
+                const createWritable = datagrams.createWritable.bind(datagrams);
+                datagrams.createWritable = (options) => intercept(createWritable(options));
+            } else {
+                intercept(datagrams.writable);
+            }
+        }
+        async createUnidirectionalStream(options) {
+            if (failCreates > 0) {
+                failCreates--; refusedCreates++;
+                throw Object.assign(new Error("Failed to create send stream"), {name: "WebTransportError"});
+            }
+            const stream = await super.createUnidirectionalStream(options);
+            admittedCreates++;
+            const closeDelay = holdCloses > 0;
+            if (closeDelay) holdCloses--;
+            const firstWriteDelay = holdWrites > 0 ? writeDelayMs : 0;
+            if (firstWriteDelay) holdWrites--;
+            const getWriter = stream.getWriter.bind(stream);
+            stream.getWriter = () => {
+                const writer = getWriter();
+                const write = writer.write.bind(writer);
+                let first = true;
+                writer.write = async (chunk) => {
+                    if (first) {
+                        first = false;
+                        // Draft-22 FETCH_HEADER begins with stream type 0x5.
+                        if (chunk[0] === 5) {
+                            fetchStreams++;
+                            if (fetchGate) {
+                                heldFetch = true;
+                                await fetchGate;
+                            }
+                        }
+                        if (firstWriteDelay) {
+                            delayedWrites++;
+                            await new Promise((resolve) => setTimeout(resolve, firstWriteDelay));
+                            releasedWrites++;
+                        }
+                    }
+                    return write(chunk);
+                };
+                if (closeDelay) {
+                    const close = writer.close.bind(writer);
+                    writer.close = async () => {
+                        delayedCloses++;
+                        await new Promise((resolve) => setTimeout(resolve, 4500));
+                        completedCloses++;
+                        return close();
+                    };
+                }
+                return writer;
+            };
+            return stream;
+        }
+    };
+    const {connectScreen} = await import("/moq.js");
+    const options = {
+        url: `https://localhost:${port}/api/v1/moq`,
+        namespace: "ai-control/fixture/screen", instanceId: "fixture",
+        webtransport: {serverCertificateHashes: [{value: fingerprint}]},
+        signal: AbortSignal.timeout(30000),
+    };
+    const connect = (ticket) => connectScreen({...options, ticket});
+    const denied = async (ticket) => {
+        try { const unexpected = await connect(ticket); unexpected.close(); }
+        catch { return; }
+        throw new Error("invalid or reused ticket accepted");
+    };
+    const deadline = (promise, label, ms = 1500) => Promise.race([
+        promise, new Promise((_, reject) => setTimeout(() => reject(new Error(label)), ms)),
+    ]);
+    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const waitFor = async (test, label) => {
+        await deadline((async () => { while (!test()) await delay(15); })(), label);
+    };
+    const action = (stream, requestId) => stream.send({
+        type: "action", requestId, path: "/api/v1/actions/global",
+        body: {requestId, instanceId: "fixture", action: "home"},
+    });
+    await deadline(denied("invalid"), "invalid ticket did not close");
+    const fast = await connect("fast-ticket");
+    let slow;
+    try {
+        const results = [], keys = [];
+        let frames = 0, deltas = 0, fastError;
+        void fast.readResults((result) => results.push(result)).catch((error) => { fastError = error; });
+        // Publish a startup backlog before the native subscription catches up.
+        // Leave its actual QUIC send streams open past the old 3-second stall.
+        holdCloses = 8;
+        const burstAt = performance.now();
+        for (let i = 0; i < 8; i++) action(fast, `startup-${i}`);
+        void fast.readVideo((packet, timestamp, first) => {
+            const size = new DataView(packet.buffer, packet.byteOffset, 4).getUint32(0);
+            const meta = JSON.parse(new TextDecoder().decode(packet.subarray(4, 4 + size)));
+            if (first !== meta.keyFrame || timestamp !== Number(meta.timestampUs) || meta.sequence !== undefined) {
+                throw new Error("video objects do not match group/PTS contract");
+            }
+            if (first) keys.push(performance.now());
+            else deltas++;
+            frames++;
+            fast.send({type: "videoConsumed", timestampUs: String(timestamp)});
+        }, () => {}).catch((error) => { fastError = error; });
+        await waitFor(() => results[0]?.type === "ready" && deltas > 0, "missing ready/video");
+        let framesWhileWaitingForKey = 0;
+        if (delayedKey) {
+            let wanted = keys.length + 1;
+            fast.requestKey();
+            await waitFor(() => keys.length >= wanted || fastError, "first delayed IDR missing");
+            if (fastError) throw fastError;
+            await delay(160);
+            wanted = keys.length + 1;
+            const before = frames;
+            fast.requestKey();
+            action(fast, "during-key-delay");
+            await delay(250);
+            framesWhileWaitingForKey = frames - before;
+            if (framesWhileWaitingForKey < 4) throw new Error("refresh stopped the GOP before its replacement IDR");
+            if (results.filter((result) => result.requestId === "during-key-delay").length !== 1) {
+                throw new Error("control result blocked or repeated while awaiting IDR");
+            }
+            await waitFor(() => keys.length >= wanted || fastError, "replacement delayed IDR missing");
+            if (fastError) throw fastError;
+        }
+        await waitFor(() => results.filter((r) => r.requestId?.startsWith("startup-")).length === 8 || fastError,
+            "startup commands waited for FIN or skipped a group");
+        if (fastError) throw fastError;
+        const startupResultMs = performance.now() - burstAt;
+        const startupIds = results.filter((r) => r.requestId?.startsWith("startup-")).map((r) => r.requestId);
+        if (startupIds.some((id, i) => id !== `startup-${i}`)) throw new Error("startup actions reordered");
+        if (delayedCloses !== 8 || completedCloses !== 0) throw new Error("FIN delay was not exercised");
+        const duringDelay = frames;
+        await delay(3200);
+        action(fast, "during-fin-delay");
+        await waitFor(() => results.some((r) => r.requestId === "during-fin-delay") || fastError,
+            "later command blocked behind an unfinished group");
+        if (fastError) throw fastError;
+        if (frames <= duringDelay + 20) throw new Error("video feedback blocked behind FIN");
+        const framesDuringFinDelay = frames - duringDelay;
+        results.splice(1);
+        const nextKey = keys.length + 1;
+        await delay(140);
+        const requestedAt = performance.now();
+        fast.requestKey();
+        await waitFor(() => keys.length === nextKey || fastError, "NEW_GROUP_REQUEST produced no IDR");
+        if (fastError) throw fastError;
+        const refreshMs = keys.at(-1) - requestedAt;
+        if (refreshMs > 650 || refreshMs < 0) throw new Error(`IDR not driven by refresh (${refreshMs} ms)`);
+        results.splice(1);
+        // Use the fixture's ten-second tickets before the long fault cases.
+        await deadline(denied("fast-ticket"), "replayed ticket did not close");
+        slow = await connect("slow-ticket");
+        const slowResults = [];
+        void slow.readResults((result) => slowResults.push(result)).catch(() => {});
+        void slow.readVideo(() => {}, () => {}).catch(() => {});
+        action(fast, "fast-1");
+        action(slow, "slow-1");
+        await waitFor(() => results.length >= 2 && slowResults.length >= 2, "no bidirectional action results");
+        if (results[1].peer !== "fast" || results[1].requestId !== "fast-1" ||
+            slowResults[1].peer !== "slow" || slowResults[1].requestId !== "slow-1") {
+            throw new Error("results crossed peers");
+        }
+        const before = frames;
+        const slowClose = await deadline(slow.closed, "slow viewer did not time out", 4500);
+        if (!slowClose.message.includes("消费确认超时") || slowClose.cause?.code !== 64) {
+            throw new Error(`missing consumption close reason: ${slowClose.message}`);
+        }
+        action(fast, "fast-2");
+        await waitFor(() => results.length >= 3 && frames > before + 10 || fastError, "healthy viewer stalled");
+        if (fastError) throw fastError;
+        if (results[2].peer !== "fast" || results[2].requestId !== "fast-2") throw new Error("bad result");
+        const healthyFramesDuringSlowPeer = frames - before;
+
+        const probe = resultProbe = {release: Promise.withResolvers()};
+        const resultIds = Array.from({length: 40}, (_, i) => `results-probe-${i}`);
+        const recoveredIds = () => results.filter((r) => resultIds.includes(r.requestId)).map((r) => r.requestId);
+        let resultFetchRecovery;
+        try {
+            action(fast, "results-probe-arm");
+            await waitFor(() => probe.alias !== undefined &&
+                results.some((r) => r.requestId === "results-probe-arm"), "could not identify results track");
+            const beforeFrames = frames;
+            action(fast, resultIds[0]);
+            await waitFor(() => probe.heldAt !== undefined, "original result stream was not held");
+            // Let the group age before later results expose the hole. The old
+            // 500 ms pool can reclaim it before the ~1 s FETCH grace elapses.
+            await delay(200);
+            for (const id of resultIds.slice(1)) {
+                action(fast, id);
+                await delay(8);
+            }
+            await waitFor(() => recoveredIds().length >= resultIds.length || fastError,
+                "FETCH did not recover an overtaken result");
+            if (fastError) throw new Error(`${fastError.message}: ${fastError.detail}`, {cause: fastError});
+            if (probe.released || frames <= beforeFrames + 10) throw new Error("no recovery while original was held");
+            resultFetchRecovery = {recoveredMs: performance.now() - probe.heldAt,
+                group: String(probe.target), results: recoveredIds().length, frames: frames - beforeFrames};
+        } finally {
+            resultProbe = undefined;
+            probe.release.resolve();
+        }
+        await waitFor(() => probe.released, "original result stream did not resume");
+        action(fast, "after-result-fetch");
+        await waitFor(() => results.some((r) => r.requestId === "after-result-fetch") || fastError,
+            "control stopped after the original result stream arrived");
+        if (fastError) throw fastError;
+        if (JSON.stringify(recoveredIds()) !== JSON.stringify(resultIds)) {
+            throw new Error("fetched results reordered or repeated");
+        }
+
+        const pauses = [];
+        for (let pause = 0; pause < 3; pause++) {
+            const beforePause = frames;
+            const until = performance.now() + 1000;
+            while (performance.now() < until) {}
+            const resumed = performance.now();
+            action(fast, `pause-${pause}`);
+            await waitFor(() => frames > beforePause + 5 &&
+                results.some((result) => result.requestId === `pause-${pause}`) || fastError, "pause recovery failed");
+            if (fastError) throw fastError;
+            pauses.push(performance.now() - resumed);
+            await delay(100);
+        }
+        failCreates = 3;
+        action(fast, "create-retry");
+        await waitFor(() => results.some((result) => result.requestId === "create-retry") || fastError,
+            "rejected create lost a command");
+        if (fastError) throw fastError;
+        if (refusedCreates !== 3) throw new Error("stream create fault was not exercised");
+        const fetchRecovery = [];
+        for (const ms of [1200, 2500]) {
+            const ids = [`late-${ms}`, `following-${ms}`];
+            const beforeFrames = frames, beforeFetches = fetchStreams;
+            const started = performance.now();
+            holdWrites = 1;
+            writeDelayMs = ms;
+            ids.forEach((id) => action(fast, id));
+            await waitFor(() => ids.every((id) => results.some((r) => r.requestId === id)) || fastError,
+                "FETCH did not recover an overtaken command");
+            if (fastError) throw fastError;
+            const recoveredMs = performance.now() - started;
+            // Let the delayed original arrive too: the ordered reader must deduplicate it.
+            await delay(ms + 150);
+            const actual = results.filter((r) => ids.includes(r.requestId)).map((r) => r.requestId);
+            if (JSON.stringify(actual) !== JSON.stringify(ids)) throw new Error("fetched action reordered or replayed");
+            if (fetchStreams <= beforeFetches) throw new Error("command FETCH stream was not exercised");
+            if (frames <= beforeFrames + 20) throw new Error("video stalled during command FETCH");
+            fetchRecovery.push({delayMs: ms, recoveredMs, fetchStreams: fetchStreams - beforeFetches,
+                frames: frames - beforeFrames});
+        }
+        if (delayedWrites !== 2 || releasedWrites !== 2) throw new Error("first write delay was not exercised");
+        const blockedIds = ["blocked-command", "behind-blocked-command"];
+        const gate = Promise.withResolvers();
+        fetchGate = gate.promise;
+        holdWrites = 1;
+        writeDelayMs = 4800;
+        blockedIds.forEach((id) => action(fast, id));
+        let framesWithBlockedCommand;
+        try {
+            await waitFor(() => heldFetch || fastError, "command FETCH did not start");
+            if (fastError) throw fastError;
+            const beforeBlocked = frames;
+            await delay(3300);
+            if (fastError) throw fastError;
+            if (results.some((r) => blockedIds.includes(r.requestId))) throw new Error("action crossed the command gap");
+            framesWithBlockedCommand = frames - beforeBlocked;
+            if (framesWithBlockedCommand < 60) throw new Error("feedback did not advance during the command gap");
+        } finally {
+            fetchGate = undefined;
+            gate.resolve();
+        }
+        await waitFor(() => blockedIds.every((id) => results.some((r) => r.requestId === id)) || fastError,
+            "blocked commands did not recover");
+        await waitFor(() => releasedWrites === 3 || fastError, "blocked original was not released");
+        await delay(100);
+        if (fastError) throw fastError;
+        const blockedResults = results.filter((r) => blockedIds.includes(r.requestId)).map((r) => r.requestId);
+        if (JSON.stringify(blockedResults) !== JSON.stringify(blockedIds)) throw new Error("blocked action reordered or replayed");
+
+        dropFeedback = true;
+        await waitFor(() => !dropFeedback || fastError, "missing feedback retry after the last ACK was lost");
+        if (fastError) throw fastError;
+        const beforeRetry = frames;
+        await waitFor(() => frames > beforeRetry + 12 || fastError, "video did not resume after feedback retry");
+        if (fastError) throw fastError;
+        return {frames, deltas, framesWhileWaitingForKey, refreshMs, pauseRecoveryMs: pauses, refusedCreates, admittedCreates,
+            fetchRecovery, resultFetchRecovery, framesWithBlockedCommand, droppedFeedback, repeatedFeedback,
+            startupResultMs, delayedCloses, healthyFramesDuringFinDelay: framesDuringFinDelay,
+            slowCloseReason: slowClose.message, healthyFramesDuringSlowPeer};
+    } finally {
+        slow?.close();
+        fast.close();
+        window.WebTransport = NativeTransport;
+    }
+}"""
+
+
+def main():
+    delayed_key = "--delayed-key" in sys.argv
+    full_bridge = "--bridge" in sys.argv or delayed_key
+    fixture, bundle = map(lambda name: Path(name).resolve(),
+                          (arg for arg in sys.argv[1:] if arg not in ("--bridge", "--delayed-key")))
+    with tempfile.TemporaryDirectory(prefix="moq-catalog-") as tmp:
+        folder = Path(tmp)
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                "-outform", "DER", "-out", "cert.der", "-keyout", "private.pem",
+            ],
+            cwd=folder, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", "private.pem", "-outform", "DER", "-out", "key.der"],
+            cwd=folder, check=True, capture_output=True,
+        )
+        fingerprint = hashlib.sha256((folder / "cert.der").read_bytes()).hexdigest()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/moq.js":
+                    body, mime = bundle.read_bytes(), "application/javascript"
+                else:
+                    body, mime = b"<!doctype html><title>MoQ catalog fixture</title>", "text/html"
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as page_server:
+            thread = threading.Thread(target=page_server.serve_forever, daemon=True)
+            thread.start()
+            with subprocess.Popen(
+                [fixture, folder / "cert.der", folder / "key.der"],
+                stdout=subprocess.PIPE, text=True,
+                env={**os.environ, "RUST_BACKTRACE": "1", "MOQ_FIXTURE_KEY_DELAY_MS": "500" if delayed_key else "0"},
+            ) as server:
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(server.stdout, selectors.EVENT_READ)
+                        if not selector.select(timeout=5):
+                            raise TimeoutError("WebTransport fixture did not bind")
+                        port = int(server.stdout.readline())
+                    with sync_playwright() as playwright:
+                        browser = playwright.chromium.launch()
+                        page = browser.new_page()
+                        page.on("console", lambda message: print(f"browser {message.type}: {message.text}"))
+                        page.goto(f"http://localhost:{page_server.server_port}")
+                        if full_bridge:
+                            print(page.evaluate(BRIDGE_TEST, {"port": port, "fingerprint": fingerprint,
+                                                             "delayedKey": delayed_key}))
+                            return
+                        result = page.evaluate(
+                            """async ({port, fingerprint}) => {
+                                const {open} = await import("/moq.js");
+                                const stream = await open({
+                                    url: `https://localhost:${port}/api/v1/moq`,
+                                    namespace: "ai-control/fixture/screen",
+                                    webtransport: {serverCertificateHashes: [{value: fingerprint}]},
+                                    signal: AbortSignal.timeout(5000),
+                                });
+                                try {
+                                    return {
+                                        version: stream.session.version,
+                                        catalog: await Promise.race([
+                                            stream.readCatalog(),
+                                            new Promise((_, reject) => setTimeout(() => reject(new Error("Catalog timeout")), 5000)),
+                                        ]),
+                                    };
+                                } finally {
+                                    stream.close();
+                                }
+                            }""",
+                            {"port": port, "fingerprint": fingerprint},
+                        )
+                        assert result["version"] == "moq-transport-22", result
+                        assert result["catalog"]["tracks"] == [
+                            {"name": "video", "packaging": "ai-control.screen.v1", "isLive": True, "role": "video"}
+                        ], result
+                        print(result)
+                        browser.close()
+                finally:
+                    if server.poll() is None:
+                        server.terminate()
+                    page_server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

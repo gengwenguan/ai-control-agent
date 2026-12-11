@@ -168,4 +168,22 @@ class VideoStreamTest {
             stream.subscribe {}.use { assertEquals(8, stream.subscriberCount) }
         }
     }
+
+    @Test
+    fun multiplexedViewersAndWebSocketsShareCapacity() {
+        VideoStream({}, {}).use { stream ->
+            val moq = stream.subscribe {}
+            assertTrue(moq.setViewers(5))
+            val sockets = List(3) { stream.subscribe {} }
+            assertEquals(8, stream.subscriberCount)
+            assertFalse(moq.setViewers(6))
+            assertThrows(IllegalStateException::class.java) { stream.subscribe {} }
+            sockets.first().close()
+            assertTrue(moq.setViewers(6))
+            assertEquals(8, stream.subscriberCount)
+            moq.close()
+            assertEquals(2, stream.subscriberCount)
+            assertFalse(moq.setViewers(1))
+        }
+    }
 }

@@ -74,9 +74,12 @@ internal data class CertificateIdentity(val address: Inet6Address, val deviceId:
 
 internal data class CertificateMaterial(
     val context: SSLContext,
-    val leaf: X509Certificate,
+    val chain: List<X509Certificate>,
+    val domain: String,
     val version: String,
-)
+) {
+    val leaf: X509Certificate get() = chain.first()
+}
 
 /** Platform-independent protocol checks; the provider is never installed globally. */
 internal object CertificateProtocol {
@@ -197,7 +200,7 @@ internal object CertificateProtocol {
             init(store, password)
         }.keyManagers
         val context = SSLContext.getInstance("TLS").apply { init(managers, null, null) }
-        return CertificateMaterial(context, leaf, version)
+        return CertificateMaterial(context, chain, domain, version)
     }
 
     private fun systemTrust(): X509TrustManager = TrustManagerFactory

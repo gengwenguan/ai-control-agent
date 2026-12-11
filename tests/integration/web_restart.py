@@ -49,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
             html = html.replace("/*__PHONE_APP_CSS__*/", (ROOT / "app/src/main/assets/web/app.css").read_text())
             html = html.replace("/*__PHONE_APP_JS__*/", (ROOT / "app/src/main/assets/web/app.js").read_text())
             self.respond(html.encode(), "text/html")
-        elif self.path in ("/app.js", "/app.css"):
+        elif self.path in ("/app.js", "/app.css", "/diagnostics.js"):
             path = ROOT / "app/src/main/assets/web" / self.path[1:]
             self.respond(path.read_bytes(), "application/javascript" if self.path.endswith(".js") else "text/css")
         elif self.path.endswith("/status"):

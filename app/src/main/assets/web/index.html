@@ -89,7 +89,8 @@
           <label for="screenMode">画面模式</label>
           <select id="screenMode" aria-describedby="videoStatus">
             <option value="jpeg" selected>截图</option>
-            <option value="video" disabled>视频</option>
+            <option value="video" disabled>视频（WSS）</option>
+            <option value="moq" disabled>视频（MoQ）</option>
           </select>
         </div>
         <p class="hint" id="videoStatus" role="status">截图模式；视频需要 HTTPS、浏览器解码支持和手机录屏授权。</p>
@@ -126,7 +127,7 @@
           <button id="unlockPhone" class="secondary-button" type="button" disabled>唤醒并回到主屏幕</button>
           <button id="browserFullscreen" class="secondary-button" type="button">浏览器全屏</button>
         </div>
-        <p id="fullscreenHint" class="hint">手机横屏自动进入专注模式，等比放大画面；浏览器全屏支持因浏览器而异。</p>
+        <p id="fullscreenHint" class="hint">被控画面横屏时自动横向专注展示，等比放大；浏览器全屏支持因浏览器而异。</p>
         <section id="tvNodes" class="tv-nodes" aria-label="电视页面控件" hidden>
           <h3>电视页面控件</h3>
           <p id="focusedNode" role="status">正在读取焦点</p>
@@ -154,6 +155,8 @@
           <div><dt>最近帧大小</dt><dd id="frameSizeStatus">无</dd></div>
           <div><dt id="latencyLabel">请求到画面更新</dt><dd id="frameLatencyStatus">无</dd></div>
           <div><dt>帧</dt><dd id="frameStatus">无</dd></div>
+          <div><dt>诊断编号</dt><dd id="diagnosticId">等待连接</dd></div>
+          <div><dt>日志上报</dt><dd id="diagnosticStatus">等待连接</dd></div>
         </dl>
         <p class="hint">端到端延时估算本应用采样 / 开始处理画面到浏览器绘制的耗时，包含编码、传输与解码，不包含输入动作等待及物理屏幕显示。近 3 秒统计延时中位数、实际绘制帧率和接收媒体码率；未校准或没有对应时间戳时延时显示“—”。</p>
         <details><summary>连接详情</summary><p id="transportStatus" class="hint">等待连接</p></details>
@@ -162,7 +165,7 @@
         <h3>操作画面</h3>
         <p id="swipeHelp" class="hint">按住鼠标或手指移动，松开结束；30 秒未操作会自动松开。</p>
         <h3>专注与恢复</h3>
-        <p>手机横屏自动进入专注模式，画面按原比例占用可视区域；竖屏画面在横屏网页中仍会保留两侧空白。右上角“显示控制”可随时恢复工具栏；回到竖屏时自动恢复进入横屏前的常规布局，手动开启的专注模式会保留。手机息屏或锁屏时，点按画面可唤醒并进入主屏；亮屏解锁后恢复正常点击。</p>
+        <p>被控画面或观看手机转为横屏时自动进入专注模式。被控画面横屏、网页仍为竖屏时，画面自动旋转 90° 并等比放大；将观看手机横过来后按正常方向显示。点击和滑动始终对应被控画面位置，不裁切或拉伸。画面边缘的“显示控制”可恢复工具栏，同方向内不会再次自动隐藏；两端都回到竖屏时自动恢复常规布局，手动开启的专注模式会保留。手机息屏或锁屏时，点按画面可唤醒并进入主屏；亮屏解锁后恢复正常点击。</p>
         <h3>权限与连接</h3>
         <p>控制授权和录屏授权需在被控设备确认。视频不可用时可继续使用已授权的截图路径。</p>
         <p>连接异常时先检查被控设备服务；恢复后观察最新画面再操作。唤醒不能绕过系统安全锁屏。</p>
@@ -171,6 +174,7 @@
       </section>
     </div>
   </dialog>
+  <script nonce="cGhvbmUtY29udHJvbA==" src="/diagnostics.js"></script>
   <script nonce="cGhvbmUtY29udHJvbA==">/*__PHONE_APP_JS__*/</script>
 </body>
 </html>

@@ -2,12 +2,10 @@ package site.gwghome.aicontrol.server
 
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoWSD
-import org.json.JSONObject
 import android.util.Log
 import site.gwghome.aicontrol.capture.VideoStream
 import java.io.IOException
 import java.net.Socket
-import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -49,20 +47,7 @@ internal class VideoWebSocket(
                             viewer.discardPendingFrames()
                             continue
                         }
-                        val sequence = window.sent(now)
-                        val header = JSONObject()
-                            .put("type", "frame").put("version", 1)
-                            .put("sequence", sequence.toString())
-                            .put("instanceId", instanceId)
-                            .put("generation", frame.generation.toString())
-                            .put("screenEpoch", frame.screenEpoch.toString())
-                            .put("sourceWidth", frame.sourceWidth).put("sourceHeight", frame.sourceHeight)
-                            .put("width", frame.width).put("height", frame.height)
-                            .put("codec", frame.codec).put("timestampUs", frame.timestampUs.toString())
-                            .put("keyFrame", frame.keyFrame).toString().toByteArray(Charsets.UTF_8)
-                        val packet = ByteBuffer.allocate(4 + header.size + frame.data.size)
-                            .putInt(header.size).put(header).put(frame.data).array()
-                        send(packet)
+                        send(frame.packet(instanceId, window.sent(now)))
                     }
                 } catch (error: Exception) {
                     disconnect("send_failure", error)

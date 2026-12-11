@@ -93,11 +93,10 @@ internal class DeviceCertificates private constructor(context: Context) {
     fun detach() {
         synchronized(lock) {
             generation++
-            server = null
             pending?.cancel(false)
             pending = null
-            https?.stop()
-            https = null
+            stopHttps()
+            server = null
             if (callbackRegistered) runCatching { network.unregisterNetworkCallback(callback) }
             callbackRegistered = false
         }
@@ -117,8 +116,7 @@ internal class DeviceCertificates private constructor(context: Context) {
                     if (!updated.has("own_device_id")) updated.put("own_device_id", "phone-${UUID.randomUUID()}")
                     write(stateFile, updated)
                     if (next.hubUrl != settings.hubUrl || next.subdomain != settings.subdomain || !next.enabled) {
-                        https?.stop()
-                        https = null
+                        stopHttps()
                     }
                     saved = updated
                     settings = next
@@ -162,8 +160,7 @@ internal class DeviceCertificates private constructor(context: Context) {
         synchronized(lock) {
             pending = null
             if (https != null && https?.usable != true) {
-                https?.stop()
-                https = null
+                stopHttps()
             }
             if (server == null || !settings.enabled || blockedGeneration == generation) return
             current = JSONObject(saved.toString())
@@ -188,6 +185,7 @@ internal class DeviceCertificates private constructor(context: Context) {
                                 key, current.getString("cached_version"),
                             )
                             install(material)
+                            server?.moq?.install(material, key.private)
                             current.put("installed_version", material.version)
                             current.put("installed_domain", current.getString("certificate_domain"))
                             current.put("last_installation", installation(material.version, true, null))
@@ -204,8 +202,7 @@ internal class DeviceCertificates private constructor(context: Context) {
             observed = observed.copy(baseDomain = base, domain = domain)
             synchronized(lock) {
                 if (generation == revision && current.optString("certificate_domain") != domain) {
-                    https?.stop()
-                    https = null
+                    stopHttps()
                 }
             }
             val identity = CertificateProtocol.identity(
@@ -271,6 +268,7 @@ internal class DeviceCertificates private constructor(context: Context) {
                                     .put("installed_version", version).put("installed_domain", domain)
                                     .put("last_installation", installation(version, true, null))
                                 write(stateFile, candidate)
+                                server?.moq?.install(material, key.private)
                                 current = candidate
                                 observed = observed.copy(state = "ready")
                                 retry = 1 // Report the actual installation.
@@ -280,8 +278,7 @@ internal class DeviceCertificates private constructor(context: Context) {
                                     previous.material = previousMaterial
                                     https = previous
                                 } else {
-                                    https?.stop()
-                                    https = null
+                                    stopHttps()
                                 }
                                 current.put("last_installation", installation(version, false, "tls_install_failed"))
                                 throw CertificateProblem("tls_install_failed")
@@ -289,6 +286,9 @@ internal class DeviceCertificates private constructor(context: Context) {
                         }
                     } else if (installed == version) {
                         observed = observed.copy(state = "ready")
+                        synchronized(lock) {
+                            if (generation == revision) https?.material?.let { server?.moq?.install(it, key.private) }
+                        }
                     } else {
                         current.remove("installed_version")
                         retry = 30
@@ -314,8 +314,7 @@ internal class DeviceCertificates private constructor(context: Context) {
                 status = observed.copy(state = "error", error = "state_save_failed")
             }
             if (https != null && https?.usable != true) {
-                https?.stop()
-                https = null
+                stopHttps()
             }
             if (observed.state == "authorization_required") blockedGeneration = revision
             val expiry = https?.material?.leaf?.notAfter?.time
@@ -327,6 +326,12 @@ internal class DeviceCertificates private constructor(context: Context) {
                 } else retry)
             }
         }
+    }
+
+    private fun stopHttps() {
+        server?.moq?.stop()
+        https?.stop()
+        https = null
     }
 
     private fun install(material: CertificateMaterial) {

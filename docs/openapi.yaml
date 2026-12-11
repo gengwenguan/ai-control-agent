@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Phone and TV Control API
-  version: 1.13.0
+  version: 1.14.0
   description: |
     Screen capture and explicit remote-control API for an Android device.
     All responses close the HTTP connection. Frame images retain the newest six
@@ -111,6 +111,100 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Status"
+  /api/v1/diagnostics/web:
+    post:
+      operationId: uploadWebDiagnostics
+      summary: Store a bounded Web diagnostic batch independently of the media session.
+      description: |
+        Requires same-origin HTTPS (Origin must equal https://Host). This check
+        does not authenticate callers. Maximum 16 KiB and 40 events per batch.
+        batchId deduplicates confirmed POSTs and unconfirmed Beacon retries.
+        Only connection identifiers, lifecycle/error details, command type/sequence,
+        and frame/performance counters are retained. Unknown fields, image content,
+        input text and credentials are not stored; URLs in strings are redacted.
+        Private device storage is limited to 256 records, 2 MiB and 48 hours.
+        Oldest records expire on subsequent writes/queries. The Web client sends
+        every 30 seconds with data and on errors, caches unconfirmed batches,
+        and retries after visibility/network recovery. Beacon enqueue is not receipt.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebDiagnosticBatch"
+      responses:
+        "200":
+          description: Stored or already received batch.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, batchId]
+                properties:
+                  accepted:
+                    type: boolean
+                    enum: [true]
+                  batchId:
+                    type: string
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+    get:
+      operationId: getWebDiagnostics
+      summary: Query recent Web batches and associated MoQ close records.
+      description: |
+        Uses the existing HTTP/HTTPS API without caller authentication.
+        Returns at most the latest 32 Web batches and 32 native close records.
+        sessionId associates native records using peerId values reported by the browser.
+        peerId filters native records directly. No filter returns recent device records.
+        Web feedbackSeq/feedbackTimestampUs describe cumulative video feedback
+        published locally to the Catalog's video-feedback datagram track (or the
+        legacy commands track), not receipt by the native peer. The datagram
+        feedback sequence is independent of the command sequence. feedbackAgeMs
+        measures time since publishing the latest new timestamp. A native video
+        timeout's detail reports the last processed command (controlSeq/controlAgeMs);
+        video.consumed gives the latest accepted consumption timestamp.
+        For an unrecovered MoQ results gap, Web detail contains the expected
+        group, half-open missing interval, and the final reader error.
+        MoQ connection events include stage and stageMs for the browser's module,
+        ticket, WebTransport, SETUP, Catalog and first frame milestones. WebTransport
+        entries time one browser dial; other milestones time the page connection attempt.
+        errorName, source, code and detail are recorded when the browser exposes them.
+        These fields do not expose Chromium's internal network error codes.
+      parameters:
+        - in: query
+          name: sessionId
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9._-]{1,96}$"
+        - in: query
+          name: peerId
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9._-]{1,96}$"
+      responses:
+        "200":
+          description: Sanitized recent diagnostic records.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  batches:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WebDiagnosticBatch"
+                  native:
+                    type: array
+                    items:
+                      type: object
+                      description: peerId, instanceId, version, receivedAt, reason, detail and video progress.
+                  retentionHours:
+                    type: integer
+                    enum: [48]
+        "400":
+          $ref: "#/components/responses/Problem"
   /api/v1/ui:
     get:
       operationId: getUi
@@ -335,7 +429,7 @@ paths:
         falls back directly. Selecting JPEG or hiding/leaving the page cancels
         pending retries; recovery never replays a prior press.
         These are queue budgets, not a guaranteed end-to-end latency.
-        At most 8 viewers share one encoder. The last viewer leaving
+        At most 8 WSS and MoQ viewers in total share one encoder. The last viewer leaving
         stops encoding without revoking recording permission.
         Each binary WebSocket message contains one complete access unit:
         uint32 big-endian JSON-header byte length, UTF-8 JSON header, Annex B H.264.
@@ -362,6 +456,85 @@ paths:
           description: WebSocket Upgrade; binary screen access units follow.
         "400":
           $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+  /api/v1/moq/ticket:
+    post:
+      operationId: issueMoqTicket
+      summary: Reserve one admission to the phone's MoQ WebTransport listener.
+      description: |
+        Phone builds with MoQ enabled only. Requires active MediaProjection,
+        a valid HTTPS listener and a same-origin HTTPS POST to its configured domain
+        on TCP 9443. The one-use ticket expires after 10 seconds; it does not
+        authenticate the caller. Use it as a type 0 authorization token in the
+        MoQ SETUP, not in the query string. The WebTransport CONNECT uses the
+        path in status.moq.url over UDP 9443, with normal CA validation and MoQ
+        Transport draft-22 only. UDP reachability is independent of TCP HTTPS.
+
+        Subscribe to `catalog` in status.moq.namespace. The MSF Catalog gives
+        the private H.264 packaging ai-control.screen.v1 and a microsecond
+        timescale. Each video object is a WSS-style AU without WSS's sequence
+        field. Each group starts with SPS/PPS and IDR. Drop damaged groups and
+        use draft-22 NEW_GROUP_REQUEST on the dynamic video track to request IDR.
+        Expiry of an old GOP (StreamCode.Old), including an ordered-track gap,
+        yields to the next group without refreshing its replacement. A refresh
+        requests IDR while the current GOP remains available; the next IDR
+        closes it and opens the replacement group.
+        The Catalog's control extension names a session-specific commands
+        namespace, controlSessionId and commands/results tracks. Commands
+        carry instanceId, controlSessionId, seq (starting at one), and a
+        type: action (requestId/path/body), clock (id), ping, or videoConsumed
+        (timestampUs, a decimal string for the last consumed or discarded AU).
+        Commands and results each occupy one object per consecutive group.
+        Subscribe to commands from absolute group 1 in ascending order;
+        results start at group 0. A complete command is validated and queued
+        without waiting for the group's FIN. Group-end checks run concurrently
+        with a bounded count; an extra object closes the session, while a reset
+        or expiry after the complete command does not undo or replay it.
+        Results use the same ready/result/clock JSON as WSS. The bundled
+        browser can FETCH a missing results group. The publisher uses a 3-second
+        results read budget and shared cache idle expiry, subject to byte pressure.
+        The video track keeps its 500-ms read budget. An unrecovered gap closes
+        the control session and releases its drags. Await the application result
+        and never replay an unconfirmed action across transports. The bundled
+        viewer coalesces cumulative videoConsumed feedback over 16 ms while
+        sending actions immediately. At 350 ms or 16 pending frames the server
+        finishes the GOP and pauses new media while already-sent data drains;
+        returned credit resumes video from a fresh IDR. It still closes the
+        session after 3 seconds without consumption progress.
+        Initial connection has a 4-second
+        first-picture deadline. For a picture stalled for 1 second, it requests
+        IDR and waits up to 2 seconds from that request before reconnecting once
+        with a fresh ticket; keyframe recovery and reconnect still share a
+        4-second budget from the last displayed picture. A recovery IDR anchors
+        a new playback clock offset; later frames retain a 250-ms transit/decode
+        budget against that timeline. End-to-end metrics use independent clock
+        calibration. Failure falls back to WSS and then
+        JPEG. Protocol/authentication errors skip reconnect. Five seconds of
+        stable display restores the retry allowance. Audio remains on its own
+        WSS. Normal page hiding or mode switching cancels recovery.
+        A final results object of type closed carries code and reason before
+        draining the session: 64 means video-consumption timeout, 65 means a
+        command sequence gap, and 17 means command wait timeout. Browser
+        send-stream creation failure after bounded retries uses session code 66.
+      responses:
+        "200":
+          description: Admission ticket for one WebTransport connection.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, expiresInMs, instanceId]
+                properties:
+                  ticket:
+                    type: string
+                  expiresInMs:
+                    type: integer
+                    enum: [10000]
+                  instanceId:
+                    $ref: "#/components/schemas/InstanceId"
         "403":
           $ref: "#/components/responses/Problem"
         "503":
@@ -1338,6 +1511,52 @@ components:
           type: string
           minLength: 1
           description: If provided, the focused input must belong to this package.
+    WebDiagnosticBatch:
+      type: object
+      required: [batchId, sessionId, events]
+      properties:
+        batchId:
+          type: string
+          pattern: "^[a-zA-Z0-9._-]{1,96}$"
+        sessionId:
+          type: string
+          pattern: "^[a-zA-Z0-9._-]{1,96}$"
+        createdAt:
+          type: integer
+          format: int64
+          description: Client wall clock milliseconds, not used for device expiry.
+        receivedAt:
+          type: integer
+          format: int64
+          readOnly: true
+        receiverInstanceId:
+          type: string
+          readOnly: true
+        receiverVersion:
+          type: string
+          readOnly: true
+        environment:
+          type: object
+          properties:
+            browser:
+              type: string
+            mobile:
+              type: boolean
+        events:
+          type: array
+          maxItems: 40
+          items:
+            type: object
+            description: |
+              Retained scalar fields: at, elapsedMs, kind, hidden, online, instanceId,
+              version, versionCode, attemptId, peerId, transport, mode, phase, reason,
+              detail, code, retryable, seq, commandType, source, stage, stageMs, errorName,
+              received, decoded, drawn,
+              acknowledged, bytes, lastTimestampUs, lastFrameAgeMs, decodeQueueSize,
+              width, height, rttMs, pendingActions. Strings are capped at 256 characters.
+        summary:
+          type: object
+          description: Same scalar whitelist as events; interval frame counters and latest connection/decoder state.
     Status:
       type: object
       required: [service, instanceId, controlBackend, controlConnected, deviceType, capabilities, deviceState, authenticationRequired, https, guideUrl, openapiUrl, accessibilityConnected, textInputAvailable, uiAvailable, dragAvailable, capture, server]
@@ -1366,6 +1585,27 @@ components:
           $ref: "#/components/schemas/InstanceId"
         service:
           type: string
+        app:
+          type: object
+          description: Optional service code version; absent on older APKs.
+          properties:
+            versionName:
+              type: string
+            versionCode:
+              type: integer
+        diagnostics:
+          type: object
+          description: Optional independent Web diagnostic upload/query capability.
+          properties:
+            web:
+              type: string
+              enum: [/api/v1/diagnostics/web]
+            intervalMs:
+              type: integer
+              enum: [30000]
+            retentionHours:
+              type: integer
+              enum: [48]
         controlBackend:
           type: string
           enum: [accessibility, adb_shell]
@@ -1389,6 +1629,7 @@ components:
               type: boolean
             subscribers:
               type: integer
+              description: Combined number of WSS and MoQ video viewers.
               minimum: 0
               maximum: 8
             url:
@@ -1406,6 +1647,32 @@ components:
             maxDimension:
               type: integer
               enum: [1280]
+        moq:
+          type: object
+          description: Optional phone APK MoQ state. Disabled on TV and builds without MoQ; absent on older versions.
+          properties:
+            available:
+              type: boolean
+              description: Valid UDP listener and active recording session; does not prove UDP reachability from the client.
+            url:
+              type: string
+              enum: [/api/v1/moq]
+            namespace:
+              type: string
+              description: ai-control/<instanceId>/screen
+            videoTrack:
+              type: string
+              enum: [video]
+            frameFormat:
+              type: string
+              enum: [ai-control.screen.v1]
+            protocolVersion:
+              type: string
+              enum: [moq-transport-22]
+            subscribers:
+              type: integer
+              minimum: 0
+              maximum: 8
         audio:
           type: object
           description: Optional phone APK application playback audio state; absent on standalone TV Shell.

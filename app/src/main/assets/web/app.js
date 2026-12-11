@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const diagnostics = window.webDiagnostics;
 
   const DEFAULT_FRAME_INTERVAL_MS = 200;
   const FRAME_INTERVAL_STORAGE_KEY = "phone-control-frame-interval-ms";
@@ -10,6 +11,7 @@
   const DRAG_DURATION_MS = 32;
   const VIDEO_MAX_DELAY_MS = 250;
   const VIDEO_STALE_MS = 1000;
+  const MOQ_KEY_TIMEOUT_MS = 2000;
   const VIDEO_FRAME_TIMEOUT_MS = 4000;
   const VIDEO_RETRY_DELAYS_MS = [500, 1000, 2000];
   const VIDEO_STABLE_MS = 5000;
@@ -78,13 +80,17 @@
     instanceId: null,
     generation: 0,
     frame: null,
+    displayRatio: null,
+    viewRotation: 0,
     screenMode: "jpeg",
     preferredScreenMode: loadScreenMode(),
     autoVideoPending: true,
     video: null,
     videoRetryCount: 0,
     videoRetryTimer: null,
+    moqRecoveryDeadline: 0,
     videoAvailable: false,
+    moq: null,
     audioAvailable: false,
     audioReason: "",
     audioError: "",
@@ -137,7 +143,7 @@
     layoutBusy: false,
     panelTrigger: null,
     focusMode: false,
-    mobileLandscape: false,
+    landscapeView: false,
     orientationFocus: false,
   };
 
@@ -152,7 +158,8 @@
 
   function loadScreenMode() {
     try {
-      return localStorage.getItem(SCREEN_MODE_STORAGE_KEY) === "jpeg" ? "jpeg" : "video";
+      const saved = localStorage.getItem(SCREEN_MODE_STORAGE_KEY);
+      return saved === "jpeg" || saved === "moq" ? saved : "video";
     } catch {
       return "video";
     }
@@ -205,6 +212,7 @@
       clearLocalPointer();
       if (state.drag) clearDrag(state.drag);
       state.frame = null;
+      state.displayRatio = null;
       state.frameEtag = null;
       state.ui = null;
       state.tvNodes = [];
@@ -235,6 +243,7 @@
       setError("控制服务已重启，请根据新页面重新操作", "action");
       renderDragControls();
       renderTvActions();
+      fitScreen();
       scheduleNextFramePoll(0);
     }
     state.instanceId = instanceId;
@@ -292,7 +301,7 @@
     window.clearTimeout(control.openTimer);
     window.clearInterval(control.heartbeat);
     cancelClockProbe(control);
-    state.clockSamples = state.clockSamples.filter((sample) => sample.source !== "wss");
+    state.clockSamples = state.clockSamples.filter((sample) => sample.source !== control.transport.type);
     state.frameLatencies = [];
     renderLiveMetrics();
     control.resolveReady(false);
@@ -301,71 +310,86 @@
       pending.reject(error);
     }
     control.pending.clear();
-    control.socket.close();
+    control.transport.close(error);
     renderViewerStatus();
   }
 
   function ensureControl() {
     if (location.protocol !== "https:" || !state.instanceId || document.hidden) return Promise.resolve(false);
     if (state.control) return state.control.readyPromise;
+    if (state.screenMode === "moq") return Promise.resolve(false);
     const socket = new WebSocket(`wss://${location.host}/api/v1/control`);
-    const control = {socket, ready: false, pending: new Map(), clockPending: null, clockBurst: 0};
-    control.readyPromise = new Promise((resolve) => { control.resolveReady = resolve; });
-    state.control = control;
-    control.openTimer = window.setTimeout(() => {
-      if (state.control === control) stopControl();
+    const control = beginControl({
+      type: "wss",
+      isOpen: () => socket.readyState === WebSocket.OPEN,
+      busy: () => socket.bufferedAmount > 0,
+      send: ({type, id, path, body}) =>
+        socket.send(type === "clock" ? `clock:${id}` : type === "ping" ? "ping" : JSON.stringify({path, body})),
+      close: () => socket.close(),
     }, 2000);
     socket.addEventListener("message", (event) => {
       if (state.control !== control) return;
-      const receivedAt = performance.now();
-      try {
-        const message = JSON.parse(event.data);
-        observeInstance(message.instanceId);
-        if (state.control !== control) return;
-        if (message.type === "ready" && message.version === 1) {
-          control.ready = true;
-          control.clockSync = message.clockSync === true;
-          control.clockBurst = control.clockSync ? 4 : 0;
-          window.clearTimeout(control.openTimer);
-          control.heartbeat = window.setInterval(() => {
-            if (!probeClock(control) && socket.readyState === WebSocket.OPEN) socket.send("ping");
-          }, 2000);
-          control.resolveReady(true);
-          renderViewerStatus();
-          probeClock(control);
-        } else if (message.type === "clock") {
-          const pending = control.clockPending;
-          if (!pending || message.id !== pending.id) return;
-          window.clearTimeout(pending.timer);
-          control.clockPending = null;
-          calibrateClock(message, pending.startedAt, receivedAt, "wss");
-          if (control.clockBurst > 0) {
-            control.clockTimer = window.setTimeout(() => probeClock(control), 75);
-          }
-        } else if (message.type === "result") {
-          const pending = control.pending.get(message.requestId);
-          if (!pending) return;
-          control.pending.delete(message.requestId);
-          window.clearTimeout(pending.timer);
-          const body = message.body;
-          const blob = new Blob([JSON.stringify(body)], {type: "application/json"});
-          pending.resolve({
-            ok: message.httpStatus >= 200 && message.httpStatus < 300,
-            status: message.httpStatus,
-            transport: "wss",
-            headers: new Headers({"X-Control-Instance-Id": message.instanceId}),
-            json: async () => body,
-            blob: async () => blob,
-          });
-        } else throw new Error("控制连接协议无效");
-      } catch (error) {
-        stopControl(error);
-      }
+      try { receiveControl(control, JSON.parse(event.data)); }
+      catch (error) { stopControl(error); }
     });
     for (const event of ["close", "error"]) {
       socket.addEventListener(event, () => { if (state.control === control) stopControl(); });
     }
     return control.readyPromise;
+  }
+
+  function beginControl(transport, timeout) {
+    const control = {transport, ready: false, pending: new Map(), clockPending: null, clockBurst: 0};
+    control.readyPromise = new Promise((resolve) => { control.resolveReady = resolve; });
+    state.control = control;
+    control.openTimer = window.setTimeout(() => {
+      if (state.control === control) stopControl();
+    }, timeout);
+    return control;
+  }
+
+  function receiveControl(control, message) {
+    if (state.control !== control) return;
+    const receivedAt = performance.now();
+    observeInstance(message.instanceId);
+    if (state.control !== control) return;
+    const {transport} = control;
+    if (message.type === "ready" && message.version === 1 && !control.ready) {
+      control.ready = true;
+      control.clockSync = message.clockSync === true;
+      control.clockBurst = control.clockSync ? 4 : 0;
+      window.clearTimeout(control.openTimer);
+      control.heartbeat = window.setInterval(() => {
+        try {
+          if (!probeClock(control) && transport.isOpen()) transport.send({type: "ping"});
+        } catch (error) { stopControl(error); }
+      }, 2000);
+      control.resolveReady(true);
+      renderViewerStatus();
+      probeClock(control);
+    } else if (message.type === "clock") {
+      const pending = control.clockPending;
+      if (!pending || message.id !== pending.id) return;
+      window.clearTimeout(pending.timer);
+      control.clockPending = null;
+      calibrateClock(message, pending.startedAt, receivedAt, transport.type);
+      if (control.clockBurst > 0) control.clockTimer = window.setTimeout(() => probeClock(control), 75);
+    } else if (message.type === "result") {
+      const pending = control.pending.get(message.requestId);
+      if (!pending) return;
+      control.pending.delete(message.requestId);
+      window.clearTimeout(pending.timer);
+      const body = message.body;
+      const blob = new Blob([JSON.stringify(body)], {type: "application/json"});
+      pending.resolve({
+        ok: message.httpStatus >= 200 && message.httpStatus < 300,
+        status: message.httpStatus,
+        transport: transport.type,
+        headers: new Headers({"X-Control-Instance-Id": message.instanceId}),
+        json: async () => body,
+        blob: async () => blob,
+      });
+    } else throw new Error("控制连接协议无效");
   }
 
   function cancelClockProbe(control) {
@@ -377,15 +401,15 @@
 
   function probeClock(control) {
     if (state.control !== control || !control.ready || !control.clockSync || document.hidden ||
-        control.clockPending || control.pending.size || control.socket.bufferedAmount ||
-        control.socket.readyState !== WebSocket.OPEN) return false;
+        control.clockPending || control.pending.size || control.transport.busy() ||
+        !control.transport.isOpen()) return false;
     const id = requestId();
     const pending = {id, startedAt: performance.now()};
     pending.timer = window.setTimeout(() => cancelClockProbe(control), 2000);
     control.clockPending = pending;
     control.clockBurst = Math.max(0, control.clockBurst - 1);
     try {
-      control.socket.send(`clock:${id}`);
+      control.transport.send({type: "clock", id});
       return true;
     } catch (error) {
       stopControl(error);
@@ -395,7 +419,7 @@
 
   function sendControlAction(path, body, timeoutMs) {
     const control = state.control;
-    if (!control?.ready || control.socket.readyState !== WebSocket.OPEN) {
+    if (!control?.ready || !control.transport.isOpen()) {
       return Promise.reject(new Error("控制连接已断开，请重新操作"));
     }
     return new Promise((resolve, reject) => {
@@ -409,7 +433,7 @@
       }, timeoutMs);
       control.pending.set(body.requestId, {resolve, reject, timer});
       try {
-        control.socket.send(JSON.stringify({path, body}));
+        control.transport.send({type: "action", requestId: body.requestId, path, body});
       } catch (error) {
         stopControl(error);
       }
@@ -426,14 +450,21 @@
   }
 
   function setError(message = "", source = "frame") {
+    if (message && message !== state.errors[source] && (source === "frame" || source === "status")) {
+      diagnostics?.record("error", {source, reason: message}, true);
+    }
     state.errors[source] = message;
     elements.errorMessage.textContent =
       state.errors.action || state.errors.config || state.errors.ui || state.errors.frame || state.errors.status || "";
     renderViewerStatus();
   }
 
+  function inVideoMode() {
+    return state.screenMode !== "jpeg";
+  }
+
   function videoPictureStale() {
-    return state.screenMode === "video" && Boolean(state.video) &&
+    return inVideoMode() && Boolean(state.video) &&
       performance.now() - state.video.lastFrame > VIDEO_STALE_MS;
   }
 
@@ -467,7 +498,7 @@
             : "手机已息屏或锁屏，当前无法一键唤醒")
         : !state.captureReady ? "画面采集不可用，请检查被控设备授权"
           : state.errors.frame ? "画面更新失败，已暂停画面操作"
-            : state.screenMode === "video" && blocked
+            : inVideoMode() && blocked
               ? (state.videoRetryCount || videoPictureStale()
                 ? "视频画面恢复中，已暂停画面操作" : "等待视频首帧，暂不可操作")
             : "";
@@ -480,13 +511,14 @@
       : state.unlockBusy ? "正在唤醒" : wakeAvailable ? "可唤醒"
         : ready ? "可控制" : !state.controlReady ? "等待控制授权" : "等待画面";
     elements.serviceStatus.textContent = state.statusConnected ? "已连接" : "未连接";
-    elements.modeSummary.textContent = state.screenMode === "video" ? "视频" : "截图";
-    elements.latencyLabel.textContent = state.screenMode === "video" ? "收帧到绘制" : "请求到画面更新";
-    elements.jpegHint.textContent = state.screenMode === "video"
+    elements.modeSummary.textContent = state.screenMode === "moq" ? "MoQ" : inVideoMode() ? "视频" : "截图";
+    elements.latencyLabel.textContent = inVideoMode() ? "收帧到绘制" : "请求到画面更新";
+    elements.jpegHint.textContent = inVideoMode()
       ? "视频模式下，截图间隔与 JPEG 质量不作用于视频。" : "截图间隔与 JPEG 质量仅作用于截图模式。";
-    elements.transportStatus.textContent = state.control?.ready
-      ? "控制：WSS 已连接；画面：" + (state.screenMode === "video" ? "WSS 视频" : "HTTP 截图")
-      : "控制：HTTP（WSS 未建立）；画面：" + (state.screenMode === "video" ? "WSS 视频" : "HTTP 截图");
+    const controlLabel = state.control?.ready ? (state.control.transport.type === "moq" ? "MoQ" : "WSS")
+      : state.screenMode === "moq" ? "MoQ 连接中" : "HTTP";
+    elements.transportStatus.textContent = `控制：${controlLabel}；画面：` +
+      (state.screenMode === "moq" ? "MoQ 视频" : inVideoMode() ? "WSS 视频" : "HTTP 截图");
     document.querySelectorAll("[data-global-action]").forEach((button) => {
       button.disabled = !state.controlReady || !state.statusConnected ||
         Boolean(state.drag) || state.unlockBusy || state.layoutBusy;
@@ -498,10 +530,27 @@
   }
 
   function fitScreen() {
-    const bounds = elements.screenStage.getBoundingClientRect();
     const source = state.frame?.source;
-    const ratio = source?.width > 0 && source?.height > 0 ? source.width / source.height : state.isTv ? 16 / 9 : 9 / 20;
-    const width = Math.min(bounds.width, bounds.height * ratio);
+    if (source?.width > 0 && source?.height > 0) state.displayRatio = source.width / source.height;
+    const ratio = state.displayRatio ?? (state.isTv ? 16 / 9 : 9 / 20);
+    const touchViewer = navigator.maxTouchPoints > 0 || window.matchMedia("(any-pointer: coarse)").matches;
+    const landscape = touchViewer && (viewportOrientation.matches || state.displayRatio > 1);
+    if (landscape !== state.landscapeView) {
+      state.landscapeView = landscape;
+      if (landscape && !state.focusMode) setFocusMode(true, true);
+      else if (!landscape && state.orientationFocus) setFocusMode(false);
+    }
+    const rotation = state.focusMode && touchViewer && !viewportOrientation.matches && state.displayRatio > 1 ? 90 : 0;
+    if (rotation !== state.viewRotation) {
+      requestDragEnd(true);
+      clearLocalPointer();
+      state.viewRotation = rotation;
+      document.body.classList.toggle("rotated-view", rotation === 90);
+    }
+    const bounds = elements.screenStage.getBoundingClientRect();
+    const availableWidth = rotation ? bounds.height : bounds.width;
+    const availableHeight = rotation ? bounds.width : bounds.height;
+    const width = Math.min(availableWidth, availableHeight * ratio);
     elements.screenShell.style.width = `${width}px`;
     elements.screenShell.style.height = `${width / ratio}px`;
   }
@@ -604,8 +653,17 @@
       }
       const status = await response.json();
       observeInstance(status.instanceId);
+      diagnostics?.configure(status, () => ({
+        mode: state.screenMode, transport: state.video?.type || state.control?.transport.type || "http",
+        lastFrameAgeMs: state.video ? Math.round(performance.now() - state.video.lastFrame) : 0,
+        lastTimestampUs: state.video?.lastTimestampUs || 0,
+        decodeQueueSize: state.video?.decoder?.decodeQueueSize || 0,
+        pendingActions: state.control?.pending.size || 0,
+        feedbackAgeMs: state.video?.feedbackAt === undefined ? undefined
+          : Math.round(performance.now() - state.video.feedbackAt),
+        width: elements.screenVideo.width, height: elements.screenVideo.height,
+      }));
       if (!document.hidden) calibrateClock(status.clock, startedAt, receivedAt);
-      void ensureControl();
       const shellFrameFresh = status.controlBackend !== "adb_shell" ||
         status.capture?.mode === "on_demand" ||
         status.capture?.frameAgeMs === undefined ||
@@ -629,6 +687,8 @@
       state.unlockAvailable = !state.isTv && Boolean(status.capabilities?.unlockToHome);
       state.videoAvailable = !state.isTv && Boolean(status.video?.available) &&
         window.isSecureContext && location.protocol === "https:" && typeof VideoDecoder === "function";
+      state.moq = state.videoAvailable && typeof WebTransport === "function" && status.moq?.available &&
+        status.moq.protocolVersion === "moq-transport-22" ? status.moq : null;
       const audioWasAvailable = state.audioAvailable;
       state.audioAvailable = Boolean(status.audio?.available) && window.isSecureContext &&
         location.protocol === "https:" && typeof AudioDecoder === "function" && typeof AudioContext === "function";
@@ -639,8 +699,13 @@
       if (state.audioAvailable && !audioWasAvailable) startAudio();
       renderAudioStatus();
       elements.screenMode.querySelector('[value="video"]').disabled = !state.videoAvailable;
-      if (state.autoVideoPending && state.preferredScreenMode === "video" && state.videoAvailable &&
-          !state.drag && !state.pointerStart && !state.layoutBusy && !state.unlockBusy) setScreenMode("video");
+      elements.screenMode.querySelector('[value="moq"]').disabled = !state.moq;
+      if (state.autoVideoPending && state.preferredScreenMode !== "jpeg" && state.videoAvailable &&
+          !state.drag && !state.pointerStart && !state.layoutBusy && !state.unlockBusy) {
+        setScreenMode(state.preferredScreenMode === "moq" && !state.moq ? "video" : state.preferredScreenMode);
+      }
+      if (state.screenMode === "moq" && !state.moq && state.videoAvailable) recoverVideo("MoQ 服务不可用", false);
+      if (state.screenMode !== "moq") void ensureControl();
       if (state.screenMode === "jpeg" && !elements.modeNotice.textContent) {
         elements.videoStatus.textContent = state.videoAvailable ? "视频已可用；可与截图对照操作。"
           : state.isTv ? "电视继续使用按需截图。"
@@ -648,7 +713,7 @@
               : typeof VideoDecoder !== "function" ? "当前浏览器不支持视频解码，请使用截图。"
                 : "视频需要在被控手机确认录屏授权；可继续使用已授权的截图路径。";
       }
-      if (state.screenMode === "video" && !status.video?.available) videoFallback("手机录屏授权已停止");
+      if (inVideoMode() && !status.video?.available) videoFallback("手机录屏授权已停止");
       if (!state.dragAvailable && state.gestureAvailable && !state.drag) state.swipeMode = "swipe";
       renderDeviceMode();
       renderDragControls();
@@ -661,7 +726,7 @@
         await observeDrag(drag);
       }
       elements.captureStatus.textContent = captureReady
-        ? (state.screenMode === "video" && status.video?.active ? "视频采集"
+        ? (inVideoMode() && status.video?.active ? "视频采集"
           : status.capture?.mode === "on_demand" ? "按需采集" : "运行中")
         : status.capture?.active ? "停止更新" : "未运行";
       elements.accessibilityStatus.textContent = status.controlBackend === "adb_shell"
@@ -735,9 +800,9 @@
     // Allow 1 ms for timestamp quantization.
     if (previous && Math.abs(previous.offset - sample.offset) >
         previous.uncertainty + sample.uncertainty + 1) resetClock();
-    if (previous && previous.source !== source && source === "wss") state.frameLatencies = [];
+    if (previous && previous.source !== source && source !== "http") state.frameLatencies = [];
     state.clockSamples.push(sample);
-    for (const kind of ["wss", "http"]) {
+    for (const kind of ["wss", "moq", "http"]) {
       const samples = state.clockSamples.filter((item) => item.source === kind).slice(-16);
       state.clockSamples = state.clockSamples.filter((item) => item.source !== kind).concat(samples);
     }
@@ -746,8 +811,8 @@
   function bestClock(now) {
     state.clockSamples = state.clockSamples.filter((sample) =>
       now - sample.at < CLOCK_SAMPLE_LIFETIME_MS);
-    const wss = state.clockSamples.filter((sample) => sample.source === "wss");
-    return (wss.length ? wss : state.clockSamples).reduce((best, sample) =>
+    const live = state.clockSamples.filter((sample) => sample.source !== "http");
+    return (live.length ? live : state.clockSamples).reduce((best, sample) =>
       !best || sample.uncertainty < best.uncertainty ? sample : best, null);
   }
 
@@ -926,12 +991,13 @@
   }
 
   function imageContentRect() {
-    const image = state.screenMode === "video" ? elements.screenVideo : elements.screenImage;
+    const image = inVideoMode() ? elements.screenVideo : elements.screenImage;
     if (!state.frame || image.hidden) {
       return null;
     }
     const bounds = image.getBoundingClientRect();
-    const imageRatio = state.frame.image.width / state.frame.image.height;
+    const ratio = state.frame.image.width / state.frame.image.height;
+    const imageRatio = state.viewRotation ? 1 / ratio : ratio;
     const boundsRatio = bounds.width / bounds.height;
     let width;
     let height;
@@ -948,7 +1014,7 @@
       top = bounds.top;
       left = bounds.left + (bounds.width - width) / 2;
     }
-    return {left, top, width, height};
+    return {left, top, width, height, rotation: state.viewRotation};
   }
 
   function normalizedPoint(event, clamp = false, rect = imageContentRect()) {
@@ -960,7 +1026,9 @@
     if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) {
       return null;
     }
-    return {x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y))};
+    const u = Math.max(0, Math.min(1, x));
+    const v = Math.max(0, Math.min(1, y));
+    return rect.rotation === 90 ? {x: v, y: 1 - u} : {x: u, y: v};
   }
 
   function showTouchMarker(point, keepVisible = false) {
@@ -969,10 +1037,12 @@
     if (!rect) {
       return;
     }
-    elements.touchMarker.style.left =
-      `${rect.left - shellRect.left + point.x * rect.width}px`;
-    elements.touchMarker.style.top =
-      `${rect.top - shellRect.top + point.y * rect.height}px`;
+    elements.touchMarker.style.left = rect.rotation === 90
+      ? `${rect.top - shellRect.top + point.x * rect.height}px`
+      : `${rect.left - shellRect.left + point.x * rect.width}px`;
+    elements.touchMarker.style.top = rect.rotation === 90
+      ? `${shellRect.right - rect.left - rect.width + point.y * rect.width}px`
+      : `${rect.top - shellRect.top + point.y * rect.height}px`;
     elements.touchMarker.dataset.visible = "true";
     window.clearTimeout(state.touchMarkerTimer);
     if (!keepVisible) {
@@ -1284,7 +1354,7 @@
       error.drag = result.drag;
       throw error;
     }
-    if (phase === "start") drag.live = response.transport === "wss";
+    if (phase === "start") drag.live = response.transport === "wss" || response.transport === "moq";
     scheduleNextFramePoll(0);
     if (result.status === "superseded") return null;
     if (!pointers) return [];
@@ -1690,7 +1760,7 @@
     resetLiveMetrics();
     if (!document.hidden) {
       pollStatus();
-      if (state.screenMode === "video") {
+      if (inVideoMode()) {
         state.videoRetryCount = 0;
         startVideo();
       }
@@ -1788,20 +1858,17 @@
       : "浏览器全屏已退出；网页专注仍可通过“显示控制”恢复。";
     fitScreen();
   });
+  const viewportOrientation = window.matchMedia("(orientation: landscape)");
   function resizeViewport() {
     requestDragEnd(true);
     clearLocalPointer();
-    const landscape = window.matchMedia("(orientation: landscape) and (pointer: coarse)").matches;
-    if (landscape !== state.mobileLandscape) {
-      state.mobileLandscape = landscape;
-      if (landscape && !state.focusMode) setFocusMode(true, true);
-      else if (!landscape && state.orientationFocus) setFocusMode(false);
-    }
+    document.documentElement.style.setProperty("--viewport-width", `${window.visualViewport?.width || window.innerWidth}px`);
     document.documentElement.style.setProperty("--viewport-height", `${window.visualViewport?.height || window.innerHeight}px`);
     fitScreen();
   }
   window.addEventListener("resize", resizeViewport);
   window.visualViewport?.addEventListener("resize", resizeViewport);
+  viewportOrientation.addEventListener("change", resizeViewport);
   window.addEventListener("blur", () => {
     requestDragEnd(true);
     clearLocalPointer();
@@ -1892,26 +1959,33 @@
     elements.screenEmpty.hidden = false;
   }
 
-  function stopVideo() {
-    stopAudio();
+  function stopVideo(keepAudio = false) {
+    if (!keepAudio) {
+      stopAudio();
+      state.moqRecoveryDeadline = 0;
+    }
     window.clearTimeout(state.videoRetryTimer);
     state.videoRetryTimer = null;
     const video = state.video;
-    if (video || state.screenMode === "video") resetLiveMetrics();
+    if (video || inVideoMode()) resetLiveMetrics();
     state.video = null;
     if (video) {
+      diagnostics?.record("video", {phase: "stopped", transport: video.type});
       clearInterval(video.heartbeat);
       clearInterval(video.watchdog);
+      clearTimeout(video.openTimer);
       cancelAnimationFrame(video.animation);
       video.latest?.frame.close();
       if (video.decoder?.state !== "closed") video.decoder?.close();
-      video.socket.close();
+      if (video.type === "moq" && state.control === video.control) stopControl();
+      video.close?.();
     }
     elements.screenVideo.hidden = true;
-    if (state.screenMode === "video") state.frame = null;
+    if (inVideoMode()) state.frame = null;
   }
 
   function videoFallback(reason) {
+    diagnostics?.record("recovery", {phase: "fallback_jpeg", reason}, true);
     stopVideo();
     requestDragEnd(true);
     clearLocalPointer();
@@ -1927,10 +2001,40 @@
     scheduleNextFramePoll(0);
   }
 
-  function recoverVideo(reason) {
-    stopVideo();
-    if (document.hidden || state.screenMode !== "video") return;
+  function recoverVideo(reason, retryMoq = true) {
+    diagnostics?.record("recovery", {phase: "restart", reason, retryable: retryMoq}, true);
+    const deadline = state.moqRecoveryDeadline ||
+      (state.video?.lastFrame ?? performance.now()) + VIDEO_FRAME_TIMEOUT_MS;
+    stopVideo(true);
+    if (document.hidden || !inVideoMode()) return;
     invalidateVideoPicture();
+    if (state.screenMode === "moq") {
+      if (state.drag) clearDrag(state.drag, "MoQ 控制已断开，未确认的动作请观察画面");
+      clearLocalPointer();
+      const now = performance.now();
+      state.moqRecoveryDeadline = deadline;
+      if (retryMoq && state.videoRetryCount === 0 && now < state.moqRecoveryDeadline) {
+        state.videoRetryCount = 1;
+        elements.videoStatus.textContent = `正在重新连接 MoQ：${reason}`;
+        showModeNotice(elements.videoStatus.textContent, false, 4000);
+        const generation = state.generation;
+        state.videoRetryTimer = window.setTimeout(() => {
+          state.videoRetryTimer = null;
+          if (generation === state.generation && !document.hidden && state.screenMode === "moq") startVideo();
+        }, 150);
+        renderViewerStatus();
+        return;
+      }
+      state.moqRecoveryDeadline = 0;
+      state.screenMode = "video";
+      diagnostics?.record("recovery", {phase: "fallback_wss", reason}, true);
+      state.videoRetryCount = 0;
+      elements.screenMode.value = "video";
+      showModeNotice(`MoQ 已断开，正在切换到 WSS：${reason}`, true, 6000);
+      startVideo();
+      void ensureControl();
+      return;
+    }
     if (state.videoRetryCount >= VIDEO_RETRY_DELAYS_MS.length) {
       videoFallback(`视频恢复失败：${reason}`);
       return;
@@ -1946,42 +2050,53 @@
   }
 
   function resetVideoDecoder(video) {
+    if (!video.decoder || video.configuring) return;
     video.decoder.reset();
     video.decoder.configure(video.config);
     video.metadata.clear();
     video.latest?.frame.close();
     video.latest = null;
     video.waitingForKey = true;
-    if (video.socket.readyState === WebSocket.OPEN) video.socket.send("key");
+    video.key();
   }
 
   function acknowledgeVideo(video, sequence) {
-    if (state.video === video && video.socket.readyState === WebSocket.OPEN &&
-        sequence > video.acknowledged) {
-      video.socket.send(`ack:${sequence}`);
+    if (state.video === video && sequence > video.acknowledged) {
+      video.ack(sequence);
+      diagnostics?.count("acknowledged");
       video.acknowledged = sequence;
     }
   }
 
   function startVideo() {
-    stopVideo();
+    stopVideo(true);
     if (document.hidden) return;
     if (!state.videoAvailable) return videoFallback("视频需要 HTTPS、浏览器解码支持和手机录屏授权");
+    if (state.screenMode === "moq" && !state.moq) return recoverVideo("MoQ 服务不可用", false);
     stopFrameTimer();
     invalidateVideoPicture();
     elements.videoStatus.textContent = state.videoRetryCount
       ? `视频恢复中（${state.videoRetryCount}/${VIDEO_RETRY_DELAYS_MS.length}），等待首帧…`
       : "视频连接中，等待首帧…";
-    const socket = new WebSocket(`wss://${location.host}/api/v1/screen/video`);
-    socket.binaryType = "arraybuffer";
-    const video = {socket, decoder: null, generation: null, configuring: false,
+    const video = {type: state.screenMode === "moq" ? "moq" : "wss",
+      decoder: null, generation: null, configuring: false,
       waitingForKey: true, metadata: new Map(), latest: null, animation: 0,
-      acknowledged: 0, lastFrame: performance.now(), stableSince: 0, clockOffset: null};
+      acknowledged: -1, lastFrame: performance.now(), stableSince: 0, clockOffset: null, keyRequestedAt: 0};
+    const budget = video.type === "moq" && state.moqRecoveryDeadline
+      ? Math.max(0, state.moqRecoveryDeadline - performance.now()) : VIDEO_FRAME_TIMEOUT_MS;
     state.video = video;
+    diagnostics?.update({attemptId: requestId(), peerId: "", transport: video.type, mode: state.screenMode,
+      feedbackSeq: 0, feedbackTimestampUs: ""});
+    diagnostics?.record("video", {phase: "dialing"});
+    if (video.type === "moq") {
+      video.openTimer = window.setTimeout(() => {
+        if (state.video !== video) return;
+        diagnostics?.record("moq", {phase: "dial_timeout", stage: video.moqStage,
+          stageMs: Math.round(performance.now() - video.lastFrame)}, true);
+        recoverVideo("MoQ 连接或恢复超时", false);
+      }, budget);
+    }
     startAudio();
-    video.heartbeat = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) socket.send("ping");
-    }, 2000);
     video.watchdog = setInterval(() => {
       if (state.video !== video) return;
       const idleMs = performance.now() - video.lastFrame;
@@ -1989,98 +2104,235 @@
         invalidateVideoPicture();
         renderViewerStatus();
       }
-      if (idleMs > VIDEO_FRAME_TIMEOUT_MS) recoverVideo("视频未收到可显示的画面");
+      if (video.type === "moq") {
+        // The dial has its own four-second deadline. Recovery starts only
+        // after a displayed picture stops, not while the first dial is pending.
+        if (video.lastTimestampUs === undefined) return;
+        if (idleMs > VIDEO_STALE_MS && video.key && !video.keyRequestedAt) {
+          video.keyRequestedAt = performance.now();
+          state.moqRecoveryDeadline ||= video.lastFrame + VIDEO_FRAME_TIMEOUT_MS;
+          if (video.decoder && !video.configuring) resetVideoDecoder(video);
+          else video.key();
+        }
+        if (state.moqRecoveryDeadline && performance.now() >= state.moqRecoveryDeadline) {
+          recoverVideo("MoQ 画面恢复超时", false);
+        } else if (video.keyRequestedAt && performance.now() - video.keyRequestedAt > MOQ_KEY_TIMEOUT_MS) {
+          recoverVideo("MoQ 关键帧恢复超时");
+        }
+      } else if (idleMs > VIDEO_FRAME_TIMEOUT_MS) recoverVideo("视频未收到可显示的画面");
     }, 250);
+    if (video.type === "moq") {
+      void startMoq(video, state.moq);
+      return;
+    }
+    const socket = new WebSocket(`wss://${location.host}/api/v1/screen/video`);
+    socket.binaryType = "arraybuffer";
+    const send = (value) => { if (socket.readyState === WebSocket.OPEN) socket.send(value); };
+    video.close = () => socket.close();
+    video.key = () => send("key");
+    video.ack = (sequence) => send(`ack:${sequence}`);
+    video.heartbeat = setInterval(() => send("ping"), 2000);
     socket.onerror = () => { if (state.video === video) recoverVideo("视频连接失败"); };
     socket.onclose = () => { if (state.video === video) recoverVideo("视频连接已断开"); };
     socket.onmessage = async (event) => {
-      if (state.video !== video) return;
       try {
-        const packet = event.data;
-        if (!(packet instanceof ArrayBuffer) || packet.byteLength < 5) throw new Error("视频数据格式错误");
-        const length = new DataView(packet).getUint32(0);
-        if (length > 4096 || length + 4 >= packet.byteLength) throw new Error("视频帧头格式错误");
-        const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(packet, 4, length)));
-        if (meta.version !== 1) throw new Error("视频协议版本不支持");
-        const sequence = Number(meta.sequence);
-        if (!Number.isSafeInteger(sequence) || sequence <= 0) throw new Error("视频帧序号错误");
-        const timestamp = Number(meta.timestampUs);
-        if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error("视频时间戳错误");
-        const receivedAt = performance.now();
-        observeInstance(meta.instanceId);
-        if (state.video !== video) return;
-        const generation = `${meta.generation}:${meta.screenEpoch}:${meta.codec}:${meta.width}:${meta.height}`;
-        if (generation !== video.generation) {
-          video.clockOffset = receivedAt - timestamp / 1000;
-          video.generation = generation;
-          video.configuring = true;
-          video.waitingForKey = true;
-          video.metadata.clear();
-          video.latest?.frame.close();
-          video.latest = null;
-          if (video.decoder?.state !== "closed") video.decoder?.close();
-          invalidateVideoPicture();
-          recordMediaBytes(packet.byteLength - 4 - length, receivedAt);
-          acknowledgeVideo(video, sequence);
-          const config = {codec: meta.codec, codedWidth: meta.width, codedHeight: meta.height,
-            optimizeForLatency: true};
-          const support = await VideoDecoder.isConfigSupported(config);
-          if (state.video !== video || video.generation !== generation) return;
-          if (!support.supported) throw new Error(`浏览器不支持 ${meta.codec} 解码`);
-          video.config = config;
-          video.decoder = new VideoDecoder({
-            error: (error) => { if (state.video === video) videoFallback(`视频解码失败：${error.message}`); },
-            output: (frame) => {
-              const metadata = video.metadata.get(frame.timestamp);
-              video.metadata.delete(frame.timestamp);
-              if (state.video !== video || !metadata) { frame.close(); return; }
-              video.latest?.frame.close();
-              video.latest = {frame, meta: metadata};
-              if (!video.animation) video.animation = requestAnimationFrame(() => drawVideo(video));
-            },
-          });
-          video.decoder.configure(config);
-          video.configuring = false;
-          // Configuration detection is async; request an IDR after discarded intervening AUs.
-          if (socket.readyState === WebSocket.OPEN) socket.send("key");
-          return;
-        }
-        recordMediaBytes(packet.byteLength - 4 - length, receivedAt);
-        // The lowest observed offset anchors the two monotonic clocks. This
-        // bounds delay beyond normal transport latency, including queued input.
-        video.clockOffset = Math.min(video.clockOffset, receivedAt - timestamp / 1000);
-        const displayDeadline = Math.min(receivedAt + VIDEO_MAX_DELAY_MS,
-          timestamp / 1000 + video.clockOffset + VIDEO_MAX_DELAY_MS);
-        if (video.configuring) {
-          acknowledgeVideo(video, sequence);
-          return;
-        }
-        // Network bursts can enqueue several AUs before decoder callbacks run.
-        // Bound real decode delay as well as count; do not reset a healthy burst.
-        const oldest = video.metadata.values().next().value;
-        if (video.decoder.decodeQueueSize >= 30 || (oldest && receivedAt > oldest.displayDeadline)) {
-          resetVideoDecoder(video);
-        }
-        if (receivedAt > displayDeadline) {
-          if (!video.waitingForKey) resetVideoDecoder(video);
-          else if (meta.keyFrame && socket.readyState === WebSocket.OPEN) socket.send("key");
-          acknowledgeVideo(video, sequence);
-          return;
-        }
-        if (video.waitingForKey && !meta.keyFrame) {
-          acknowledgeVideo(video, sequence);
-          return;
-        }
-        video.waitingForKey = false;
-        video.metadata.set(timestamp, {...meta, sequence, bytes: packet.byteLength - 4 - length,
-          receivedAt, displayDeadline});
-        if (video.metadata.size > 32) throw new Error("视频解码停滞");
-        video.decoder.decode(new EncodedVideoChunk({type: meta.keyFrame ? "key" : "delta",
-          timestamp, data: new Uint8Array(packet, 4 + length)}));
+        if (!(event.data instanceof ArrayBuffer)) throw new Error("视频数据格式错误");
+        await consumeVideoPacket(video, new Uint8Array(event.data));
       } catch (error) {
         if (state.video === video) videoFallback(error.message);
       }
     };
+  }
+
+  async function startMoq(video, endpoint) {
+    stopControl();
+    const dial = new AbortController();
+    const started = performance.now();
+    video.moqStage = "module";
+    const dialEvent = (event) => diagnostics?.record("moq", {
+      stage: video.moqStage, stageMs: Math.round(performance.now() - started), ...event,
+    });
+    const fail = (error, retryable = error?.retryable !== false) => {
+      if (state.video === video) {
+        const reason = error?.message || "MoQ 连接已关闭";
+        diagnostics?.record("moq", {phase: "failed", reason, code: error?.code,
+          detail: error?.detail || error?.cause?.message, retryable, stage: video.moqStage,
+          stageMs: Math.round(performance.now() - started), errorName: error?.name}, true);
+        recoverVideo(reason, retryable);
+      }
+    };
+    let session;
+    video.close = () => { dial.abort(); session?.close(); };
+    const control = beginControl({
+      type: "moq",
+      isOpen: () => Boolean(session) && !dial.signal.aborted,
+      busy: () => false,
+      send: (message) => session.send(message),
+      close: (error) => { video.close(); queueMicrotask(() => fail(error)); },
+    }, state.moqRecoveryDeadline
+      ? Math.max(0, state.moqRecoveryDeadline - performance.now()) : VIDEO_FRAME_TIMEOUT_MS);
+    video.control = control;
+    try {
+      const {connectScreen} = await import("/moq.js").catch((error) => {
+        error.retryable = false;
+        throw error;
+      });
+      dial.signal.throwIfAborted();
+      dialEvent({phase: "module_ready"});
+      video.moqStage = "ticket";
+      const response = await fetch("/api/v1/moq/ticket", {
+        method: "POST", cache: "no-store", signal: dial.signal,
+      });
+      dialEvent({phase: "ticket_response", code: response.status});
+      if (!response.ok) {
+        const error = new Error(await readProblem(response));
+        error.retryable = response.status >= 500;
+        throw error;
+      }
+      const {ticket, instanceId} = await response.json();
+      observeInstance(instanceId);
+      if (state.video !== video) return;
+      const url = new URL(endpoint.url, location.href);
+      if (url.origin !== location.origin || !ticket || endpoint.namespace !== `ai-control/${instanceId}/screen`) {
+        const error = new Error("MoQ 连接入口无效");
+        error.retryable = false;
+        throw error;
+      }
+      video.moqStage = "webtransport";
+      session = await connectScreen({url, namespace: endpoint.namespace, instanceId, ticket, signal: dial.signal,
+        diagnostic: (event) => {
+          if (state.video !== video) return;
+          if (event.phase.startsWith("webtransport_") || event.phase === "setup_ready") {
+            dialEvent(event.phase.startsWith("webtransport_") ? {...event, stage: "webtransport"} : event);
+            if (event.phase === "webtransport_ready" && video.moqStage === "webtransport") video.moqStage = "setup";
+            if (event.phase === "setup_ready") video.moqStage = "catalog";
+            return;
+          }
+          if (event.feedbackSeq !== undefined) video.feedbackAt = performance.now();
+          diagnostics?.update({peerId: event.peerId, seq: event.seq,
+            feedbackSeq: event.feedbackSeq, feedbackTimestampUs: event.feedbackTimestampUs});
+          if (event.phase === "connected") {
+            dialEvent(event);
+            video.moqStage = "first_frame";
+          } else if (event.commandType === "action") diagnostics?.record("moq", event);
+        }});
+      if (state.video !== video || dial.signal.aborted) { session.close(); return; }
+      video.key = () => session.requestKey();
+      video.ack = (timestamp) => session.send({type: "videoConsumed", timestampUs: String(timestamp)});
+      void session.closed.then((reason) => fail(reason), fail);
+      void session.catalogs().catch(fail);
+      void session.readResults((message) => receiveControl(control, message)).catch(fail);
+      await session.readVideo(async (packet, timestamp, first) => {
+        diagnostics?.count("received");
+        diagnostics?.count("bytes", packet.byteLength);
+        try { await consumeVideoPacket(video, packet, timestamp, first); }
+        catch (error) { error.retryable = false; throw error; }
+      },
+        () => resetVideoDecoder(video));
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function consumeVideoPacket(video, packet, wireTimestamp, firstInGroup) {
+    if (state.video !== video) return;
+    if (packet.byteLength < 5) throw new Error("视频数据格式错误");
+    const length = new DataView(packet.buffer, packet.byteOffset, packet.byteLength).getUint32(0);
+    if (length > 4096 || length + 4 >= packet.byteLength) throw new Error("视频帧头格式错误");
+    const meta = JSON.parse(new TextDecoder().decode(packet.subarray(4, 4 + length)));
+    if (meta.version !== 1) throw new Error("视频协议版本不支持");
+    const timestamp = Number(meta.timestampUs);
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error("视频时间戳错误");
+    const isMoq = wireTimestamp !== undefined;
+    const sequence = wireTimestamp ?? Number(meta.sequence);
+    if (isMoq) {
+      if (wireTimestamp !== timestamp || firstInGroup !== meta.keyFrame || meta.sequence !== undefined) {
+        throw new Error("MoQ 视频分组格式错误");
+      }
+    } else if (!Number.isSafeInteger(sequence) || sequence <= 0) {
+      throw new Error("视频帧序号错误");
+    }
+    const receivedAt = performance.now();
+    observeInstance(meta.instanceId);
+    if (state.video !== video) return;
+    const data = packet.subarray(4 + length);
+    recordMediaBytes(data.byteLength, receivedAt);
+    const generation = `${meta.generation}:${meta.screenEpoch}:${meta.codec}:${meta.width}:${meta.height}`;
+    if (generation !== video.generation) {
+      video.clockOffset = receivedAt - timestamp / 1000;
+      video.generation = generation;
+      video.configuring = true;
+      video.waitingForKey = true;
+      video.metadata.clear();
+      video.latest?.frame.close();
+      video.latest = null;
+      if (video.decoder?.state !== "closed") video.decoder?.close();
+      invalidateVideoPicture();
+      if (!isMoq) acknowledgeVideo(video, sequence);
+      const config = {codec: meta.codec, codedWidth: meta.width, codedHeight: meta.height,
+        optimizeForLatency: true};
+      const support = await VideoDecoder.isConfigSupported(config);
+      if (state.video !== video || video.generation !== generation) return;
+      if (!support.supported) throw new Error(`浏览器不支持 ${meta.codec} 解码`);
+      video.config = config;
+      video.decoder = new VideoDecoder({
+        error: (error) => {
+          if (state.video === video) videoPlaybackFailed(video, `视频解码失败：${error.message}`);
+        },
+        output: (frame) => {
+          diagnostics?.count("decoded");
+          const metadata = video.metadata.get(frame.timestamp);
+          video.metadata.delete(frame.timestamp);
+          if (state.video !== video || !metadata) { frame.close(); return; }
+          video.latest?.frame.close();
+          video.latest = {frame, meta: metadata};
+          if (!video.animation) video.animation = requestAnimationFrame(() => drawVideo(video));
+        },
+      });
+      video.decoder.configure(config);
+      video.configuring = false;
+      // WSS can deliver more AUs during async setup. MoQ reads serially and retains this IDR.
+      if (!isMoq) {
+        video.key();
+        return;
+      }
+    }
+    // A recovery IDR anchors a fresh playback timeline. Keeping the old
+    // minimum after a path delay change would reject every replacement IDR.
+    if (isMoq && video.waitingForKey && meta.keyFrame) video.clockOffset = receivedAt - timestamp / 1000;
+    // Bound queued input and decode delay within the current playback timeline.
+    video.clockOffset = Math.min(video.clockOffset, receivedAt - timestamp / 1000);
+    const displayDeadline = Math.min(receivedAt + VIDEO_MAX_DELAY_MS,
+      timestamp / 1000 + video.clockOffset + VIDEO_MAX_DELAY_MS);
+    if (video.configuring) {
+      acknowledgeVideo(video, sequence);
+      return;
+    }
+    // Network bursts can enqueue several AUs before decoder callbacks run.
+    // Bound real decode delay as well as count; do not reset a healthy burst.
+    const oldest = video.metadata.values().next().value;
+    if (video.decoder.decodeQueueSize >= 30 || (oldest && receivedAt > oldest.displayDeadline)) {
+      resetVideoDecoder(video);
+    }
+    if (receivedAt > displayDeadline) {
+      if (!video.waitingForKey) resetVideoDecoder(video);
+      else if (meta.keyFrame) video.key();
+      acknowledgeVideo(video, sequence);
+      return;
+    }
+    if (video.waitingForKey && !meta.keyFrame) {
+      acknowledgeVideo(video, sequence);
+      return;
+    }
+    video.waitingForKey = false;
+    video.metadata.set(timestamp, {...meta, sequence, bytes: data.byteLength, receivedAt, displayDeadline});
+    if (video.metadata.size > 32) throw new Error("视频解码停滞");
+    video.decoder.decode(new EncodedVideoChunk({type: meta.keyFrame ? "key" : "delta", timestamp, data}));
+  }
+
+  function videoPlaybackFailed(video, reason) {
+    if (video.type === "moq") recoverVideo(reason, false);
+    else videoFallback(reason);
   }
 
   function drawVideo(video) {
@@ -2102,6 +2354,12 @@
         canvas.height = frame.displayHeight;
       }
       canvas.getContext("2d").drawImage(frame, 0, 0, canvas.width, canvas.height);
+      if (video.moqStage === "first_frame") {
+        diagnostics?.record("moq", {phase: "first_frame_draw", stage: video.moqStage,
+          stageMs: Math.round(performance.now() - video.lastFrame)});
+        video.moqStage = "streaming";
+      }
+      diagnostics?.count("drawn");
       acknowledgeVideo(video, meta.sequence);
       state.frame = {screenEpoch: meta.screenEpoch,
         source: {width: meta.sourceWidth, height: meta.sourceHeight},
@@ -2115,14 +2373,17 @@
       const now = performance.now();
       if (!video.stableSince || now - video.lastFrame > VIDEO_STALE_MS) video.stableSince = now;
       video.lastFrame = now;
+      video.keyRequestedAt = 0;
+      clearTimeout(video.openTimer);
+      state.moqRecoveryDeadline = 0;
       video.lastTimestampUs = Number(meta.timestampUs);
       if (now - video.stableSince >= VIDEO_STABLE_MS) state.videoRetryCount = 0;
       elements.frameLatencyStatus.textContent = `${Math.round(now - meta.receivedAt)} ms`;
       recordDisplayedFrame(now, meta.timestampUs);
-      elements.videoStatus.textContent = "视频模式 · H.264";
+      elements.videoStatus.textContent = video.type === "moq" ? "MoQ 视频 · H.264" : "视频模式 · H.264";
       setError();
     } catch (error) {
-      if (state.video === video) videoFallback(error.message);
+      if (state.video === video) videoPlaybackFailed(video, error.message);
     } finally {
       frame.close();
     }
@@ -2134,12 +2395,12 @@
 
   function renderAudioStatus() {
     const waiting = audioWaitingForPlayback();
-    const enabled = state.audioEnabled && !waiting && state.audioAvailable && state.screenMode === "video";
-    elements.audioToggle.disabled = !state.audioAvailable || state.screenMode !== "video";
+    const enabled = state.audioEnabled && !waiting && state.audioAvailable && inVideoMode();
+    elements.audioToggle.disabled = !state.audioAvailable || !inVideoMode();
     elements.audioToggle.setAttribute("aria-pressed", String(enabled));
     elements.audioToggle.textContent = enabled ? "静音" : "开启声音";
     if (!state.audio || waiting) {
-      elements.audioStatus.textContent = state.audioReason || state.audioError || (state.screenMode !== "video"
+      elements.audioStatus.textContent = state.audioReason || state.audioError || (!inVideoMode()
         ? "声音在视频模式播放" : waiting
           ? "浏览器需要确认播放，请点击开启声音" : state.audioEnabled
           ? "声音等待视频恢复…" : "已静音；只采集应用允许捕获的播放声音");
@@ -2320,13 +2581,14 @@
   function setScreenMode(nextMode) {
     state.autoVideoPending = false;
     state.videoRetryCount = 0;
+    state.moqRecoveryDeadline = 0;
     state.screenMode = nextMode;
     elements.screenMode.value = nextMode;
     showModeNotice("");
     resetLiveMetrics();
-    elements.frameInterval.disabled = state.screenMode === "video";
-    elements.jpegQuality.disabled = state.screenMode === "video";
-    if (state.screenMode === "video") startVideo();
+    elements.frameInterval.disabled = inVideoMode();
+    elements.jpegQuality.disabled = inVideoMode();
+    if (inVideoMode()) startVideo();
     else {
       stopVideo();
       state.frame = null;
