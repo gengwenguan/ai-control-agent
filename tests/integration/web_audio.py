@@ -123,10 +123,11 @@ class WebAudioTest(unittest.TestCase):
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
 
-    def open_video(self, audio_setup=""):
+    def open_video(self, audio_setup="", *, wait_for_picture=True):
         self.page.add_init_script(VIDEO_FIXTURE + AUDIO_FIXTURE + audio_setup)
         self.page.goto(f"https://127.0.0.1:{self.server.server_port}/")
-        self.page.wait_for_selector("#screenVideo:visible")
+        if wait_for_picture:
+            self.page.wait_for_selector("#screenVideo:visible")
 
     def tearDown(self):
         self.context.close()
@@ -212,6 +213,7 @@ class WebAudioTest(unittest.TestCase):
         self.page.route("**/api/v1/moq/ticket", lambda route: route.fulfill(
             json={"ticket": "fixture-ticket", "instanceId": "instance-a"}))
         self.page.route("**/moq.js", lambda route: route.fulfill(content_type="application/javascript", body=MOQ_FIXTURE.replace(
+            "  fixture.attempts++;", "  fixture.attempts++;\n  await fixture.connectGate;").replace(
             "  fixture.sessions.push(session);",
             """
   session.subscribeAudio=(accept)=>{
@@ -237,11 +239,20 @@ class WebAudioTest(unittest.TestCase):
 """)))
         self.open_video("""
           window.moqFixture={attempts:0, sessions:[], messages:[], keys:0, delayMs:0};
+          moqFixture.connectGate=new Promise(resolve=>moqFixture.release=resolve);
           audioFixture.moqSources=[];
           localStorage.setItem('phone-control-screen-mode','moq');
-        """)
-        self.page.wait_for_function("()=>audioFixture.scheduled>8")
+        """, wait_for_picture=False)
+        self.page.wait_for_function("()=>moqFixture.attempts===1")
         self.page.locator("#openPanel").click()
+        connecting_status = self.page.locator("#audioStatus").inner_text()
+        self.page.locator("#audioToggle").click()
+        self.page.evaluate("moqFixture.release()")
+        self.page.wait_for_selector("#screenVideo:visible")
+        self.assertEqual(0, self.page.evaluate("audioFixture.moqSources.length"))
+        self.assertEqual("声音等待视频连接…", connecting_status)
+        self.page.locator("#audioToggle").click()
+        self.page.wait_for_function("()=>audioFixture.scheduled>8")
         self.page.locator("#audioToggle").click()
         self.page.wait_for_function("()=>audioFixture.moqSources[0]?.closed && audioFixture.active===0")
         self.page.locator("#audioToggle").click()
@@ -250,8 +261,10 @@ class WebAudioTest(unittest.TestCase):
         self.page.wait_for_function("()=>document.querySelector('#audioStatus').textContent.includes('MoQ 声音轨已停止')")
         self.assertTrue(self.page.locator("#screenVideo").is_visible())
         self.assertEqual(1, self.page.evaluate("moqFixture.sessions.length"))
+        self.page.locator("#audioToggle").click()
+        self.page.wait_for_function("()=>audioFixture.moqSources.length===3 && audioFixture.active>0")
         self.page.evaluate("moqFixture.sessions[0].fail()")
-        self.page.wait_for_function("()=>moqFixture.sessions.length===2 && audioFixture.moqSources.length===3 && audioFixture.active>0")
+        self.page.wait_for_function("()=>moqFixture.sessions.length===2 && audioFixture.moqSources.length===4 && audioFixture.active>0")
         self.assertEqual(0, self.page.evaluate("audioFixture.sockets.length"))
 
 

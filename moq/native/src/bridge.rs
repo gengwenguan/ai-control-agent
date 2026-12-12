@@ -389,8 +389,7 @@ async fn peer(
             let refresh_demand = demand.clone();
             let mut frames = state.video.subscribe();
             let mut audio_demand = publication.audio.as_ref().map(track::Producer::demand);
-            let mut audio_frames = state.audio.subscribe();
-            let mut audio_active = false;
+            let mut audio_frames: Option<broadcast::Receiver<frame::Frame>> = None;
             let mut audio_last = None;
             let mut requested = false;
             let mut allowed = false;
@@ -507,13 +506,12 @@ async fn peer(
                                 false
                             }
                         };
-                        if wanted != audio_active {
-                            if wanted { audio_frames = state.audio.subscribe(); }
-                            audio_active = wanted;
+                        if wanted != audio_frames.is_some() {
+                            audio_frames = wanted.then(|| state.audio.subscribe());
                             state.events.send_async(Event::Audio { id: id.into(), active: wanted }).await?;
                         }
                     },
-                    packet = audio_frames.recv(), if audio_active => {
+                    packet = async { audio_frames.as_mut().unwrap().recv().await }, if audio_frames.is_some() => {
                         if let Ok(packet) = packet {
                             let pts = packet.timestamp.value();
                             if audio_last.is_none_or(|last| pts > last) {

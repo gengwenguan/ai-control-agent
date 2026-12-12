@@ -2071,6 +2071,7 @@
 
   function stopVideo(keepAudio = false) {
     const video = state.video;
+    state.video = null;
     if (!keepAudio || video?.type === "moq" || state.screenMode === "moq") stopAudio();
     if (!keepAudio) {
       state.moqRecoveryDeadline = 0;
@@ -2078,7 +2079,6 @@
     window.clearTimeout(state.videoRetryTimer);
     state.videoRetryTimer = null;
     if (video || inVideoMode()) resetLiveMetrics();
-    state.video = null;
     if (video) {
       diagnostics?.record("video", {phase: "stopped", transport: video.type});
       clearInterval(video.heartbeat);
@@ -2195,6 +2195,7 @@
     const budget = video.type === "moq" && state.moqRecoveryDeadline
       ? Math.max(0, state.moqRecoveryDeadline - performance.now()) : VIDEO_FRAME_TIMEOUT_MS;
     state.video = video;
+    if (state.audioEnabled) state.audioError = "";
     diagnostics?.update({attemptId: requestId(), peerId: "", transport: video.type, mode: state.screenMode,
       feedbackSeq: 0, feedbackTimestampUs: ""});
     diagnostics?.record("video", {phase: "dialing"});
@@ -2503,20 +2504,23 @@
   }
 
   function audioWaitingForPlayback() {
-    return state.audioEnabled && state.video && (!state.audio || state.audioContext?.state !== "running");
+    return state.audioEnabled && state.audioContext && state.audioContext.state !== "running" &&
+      (state.video?.type === "wss" || Boolean(state.video?.subscribeAudio));
   }
 
   function renderAudioStatus() {
     const waiting = audioWaitingForPlayback();
-    const enabled = state.audioEnabled && !waiting && state.audioAvailable && inVideoMode();
-    elements.audioToggle.disabled = !state.audioAvailable || !inVideoMode();
+    const missingTrack = state.video?.subscribeAudio === null;
+    const disabled = !state.audioAvailable || !inVideoMode() || missingTrack;
+    const enabled = !disabled && state.audioEnabled && !state.audioError && !waiting;
+    elements.audioToggle.disabled = disabled;
     elements.audioToggle.setAttribute("aria-pressed", String(enabled));
     elements.audioToggle.textContent = enabled ? "静音" : "开启声音";
     if (!state.audio || waiting) {
-      elements.audioStatus.textContent = state.audioReason || state.audioError || (!inVideoMode()
-        ? "声音在视频模式播放" : waiting
-          ? "浏览器需要确认播放，请点击开启声音" : state.audioEnabled
-          ? "声音等待视频恢复…" : "已静音；只采集应用允许捕获的播放声音");
+      elements.audioStatus.textContent = state.audioReason || (!inVideoMode()
+        ? "声音在视频模式播放" : missingTrack ? "此 MoQ 会话未提供声音"
+          : state.audioError || (waiting ? "浏览器需要确认播放，请点击开启声音" : state.audioEnabled
+            ? "声音等待视频连接…" : "已静音；只采集应用允许捕获的播放声音"));
     }
   }
 
@@ -2591,9 +2595,8 @@
 
   function startAudio() {
     const video = state.video;
-    if (!state.audioEnabled || !state.audioAvailable || !video || document.hidden) return;
-    if (video.subscribeAudio === null) {
-      state.audioError = "此 MoQ 会话未提供声音";
+    if (!state.audioEnabled || !state.audioAvailable || !video || document.hidden ||
+        (video.type === "moq" && !video.subscribeAudio)) {
       renderAudioStatus();
       return;
     }
@@ -2607,7 +2610,6 @@
         }, renderAudioStatus);
         return;
       }
-      if (video.type === "moq" && !video.subscribeAudio) return;
       if (!state.audio) connectAudio(video);
       else renderAudioStatus();
     } catch (error) {
@@ -2695,15 +2697,15 @@
   }
 
   elements.audioToggle.addEventListener("click", () => {
-    state.audioError = "";
-    if (state.audioEnabled && !audioWaitingForPlayback()) {
+    // A click can unlock AudioContext before this handler runs.
+    if (elements.audioToggle.getAttribute("aria-pressed") === "true") {
       state.audioEnabled = false;
       stopAudio();
       return;
     }
+    state.audioError = "";
     state.audioEnabled = true;
     startAudio();
-    renderAudioStatus();
   });
 
   function renderMediaVolume() {
