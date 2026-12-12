@@ -95,10 +95,19 @@
         </div>
         <p class="hint" id="videoStatus" role="status">截图模式；视频需要 HTTPS、浏览器解码支持和手机录屏授权。</p>
         <div class="setting-row">
-          <label for="audioToggle">播放声音</label>
+          <label for="audioToggle">网页播放声音</label>
           <button id="audioToggle" class="secondary-button" type="button" aria-pressed="false" aria-describedby="audioStatus" disabled>开启声音</button>
         </div>
         <p class="hint" id="audioStatus" role="status">视频模式默认开启声音；浏览器限制自动播放时，点击开启声音。</p>
+        <div id="mediaVolumeRow" class="setting-row" hidden>
+          <span id="mediaVolumeLabel">手机媒体音量</span>
+          <div class="volume-controls" role="group" aria-labelledby="mediaVolumeLabel" aria-describedby="mediaVolumeStatus">
+            <button id="volumeDown" class="secondary-button" type="button" aria-label="降低手机媒体音量" disabled>−</button>
+            <output id="mediaVolumeValue" aria-live="polite">—</output>
+            <button id="volumeUp" class="secondary-button" type="button" aria-label="提高手机媒体音量" disabled>＋</button>
+          </div>
+        </div>
+        <p class="hint" id="mediaVolumeStatus" role="status" hidden>调整被控手机的媒体音量，每次一档。</p>
         <div class="gesture-controls setting-row" aria-label="滑动控制方式">
           <label for="swipeMode">滑动方式</label>
           <select id="swipeMode" aria-describedby="swipeHelp">

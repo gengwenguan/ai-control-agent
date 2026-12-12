@@ -581,12 +581,30 @@ python3 -m venv .venv
 .venv/bin/python tests/integration/web_layout.py
 .venv/bin/python tests/integration/web_video_recovery.py
 .venv/bin/python tests/integration/web_audio.py
+.venv/bin/python tests/integration/web_volume.py
 .venv/bin/python tests/integration/web_landscape_video.py
 ```
 
 Windows 对应使用 `.venv\Scripts\python.exe`。
 这些检查启动本地 HTTP 替身并验证真实 Web 资源的重启、拖动竞争和按需截图状态，
 不会操作真实设备。Linux 上 Chromium 还可能需要系统依赖，按 Playwright 的安装提示配置。
+
+`web_volume.py` 使用正式网页验证 HTTP / WSS 的音量单步调整、连续点击保序、
+上下限、系统未改变档位、固定音量 / 旧服务 / TV、失败清空队列，以及迟到状态不会覆盖新档位。
+夹具刻意关闭无障碍控制和播放声音能力，确保媒体音量入口独立可用。
+`MediaVolumeInstrumentedTest` 在 Android 真机通过临时 HTTP 服务验证 AudioManager
+实际档位、上下限、重复 requestId、非法方向、过期实例及音频服务缺失；
+该测试会短暂改变系统媒体音量，在每个测试结束后恢复原档位。
+
+0.1.83 的普通 / MoQ 构建、lint、107 项 JVM 测试及 33 项网页音量 / 布局 / 声音回归通过。
+MI6（Android 9）真实接口验证了 0–15 档逐步增减、上下限、请求去重及非法参数 /
+旧实例拒绝，结束后恢复原来的 3/15。新增的 3 项 Android 仪器测试已编译，
+独立测试 APK 被 MIUI 的首次安装限制拦截，未运行；其状态不计为通过。
+同一 MI6 上，桌面 Chromium 的 390×844 触摸视口在截图、WSS 视频、MoQ 视频中
+分别完成 8 次音量操作，均实测 3 → 4 → 3，连续点击按序生效；
+前两组使用 WSS 控制，第三组使用 MoQ 可靠控制轨。MoQ 沿用 1200 字节 QUIC 包长
+适配测试访问路径。测试后无残留订阅或拖动，录屏及控制授权正常；
+本轮未覆盖 K50、观看端手机真实浏览器或仓库全量 E2E。
 
 `web_multitouch.py` 通过 Chromium 多点触摸事件验证三指/五指增减、十指上限、
 短暂第二指点击、移动合并、取消、退出释放、旧单指协议兼容，

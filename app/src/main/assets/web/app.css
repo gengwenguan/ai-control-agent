@@ -199,6 +199,9 @@ body.rotated-view .drag-feedback button { padding: 8px 0; }
 .setting-row { min-height: 62px; display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); }
 .range-field { width: 150px; display: flex; align-items: center; gap: 8px; }
 .range-field input { width: 115px; min-height: 44px; margin: 0; accent-color: var(--brand); }
+.volume-controls { display: flex; align-items: center; gap: 6px; }
+.volume-controls button { min-width: 44px; font-size: 20px; }
+.volume-controls output { min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; }
 .hint, .help-panel p { color: var(--text-muted); font-size: 12px; line-height: 1.7; margin: 10px 0; }
 .quick-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
 .secondary-button, .node-buttons button { min-height: 44px; padding: 8px 12px; }

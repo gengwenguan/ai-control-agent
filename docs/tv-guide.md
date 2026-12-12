@@ -68,6 +68,14 @@ Web 主页面保留方向与确认；“页面控件”一键打开更多设置�
 | `coordinateGestures` | 已有捕获和触摸能力；Shell 支持 API 22+，无障碍需 API 24+ |
 | `continuousDrag` | 已有捕获和持续触摸能力；Shell 支持 API 22+，无障碍需 API 26+ |
 
+手机 APK 的 `mediaVolume` 能力和 `POST /api/v1/actions/volume` 当前仅用于手机媒体音量。
+TV APK 和独立 TV Shell 均返回 `capabilities.mediaVolume=false`，调用该动作返回
+`409 unsupported_device`。Web 在电视模式隐藏该入口，
+不能据此推断电视外接音响或 HDMI 音量可以控制。
+
+顶部屏幕提示是手机能力；TV APK 和独立 TV Shell 均返回 `capabilities.screenHint=false`，
+`POST /api/v1/actions/hint` 返回 `409 unsupported_device`（需先使用允许的动作传输）。
+
 `runtime.controlBackend` 与 `runtime.controlConnected` 表示实际后端和连接状态。
 **Shell 模式的 `accessibilityConnected:false` 是预期值，不能据此判断控制不可用。**
 `capture.projectionActive` 在 Shell 模式是兼容状态字段，不表示使用了 MediaProjection，

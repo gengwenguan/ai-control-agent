@@ -60,6 +60,7 @@ GET /api/v1/status
 | `capabilities.screenCapture` | 当前是否至少有一个截图后端可用 |
 | `video.available` / `video.active` | 手机录屏授权可用于视频 / 当前有观看订阅；编码和浏览器解码能力在接入时验证 |
 | `audio.available` / `audio.reason` / `audio.active` | Android 10+ 手机播放声音采集可用性、不可用原因与当前订阅状态；不表示应用一定允许捕获或当前声音非静音 |
+| `capabilities.mediaVolume` / `mediaVolume` | 手机媒体音量调节能力与实际 `level/min/max`；独立于无障碍、录屏和网页声音播放，固定音量设备不可调 |
 | `capabilities.coordinateGestures` | API 24+，坐标点击和滑动需要可用截图后端及无障碍手势能力 |
 | `dragAvailable` | API 26+，按住、分段移动和松开依赖持续手势能力 |
 | `capabilities.maxTouchPoints` | 持续拖动的触点上限；当前为 10，后端不可用时为 0 |
@@ -73,6 +74,7 @@ GET /api/v1/status
 | `deviceState.interactive` | 手机是否已唤醒；false 时最新截图可能是熄屏前的旧帧 |
 | `deviceState.keyguardLocked` / `keyguardSecure` | 当前是否处于锁屏、是否配置密码等安全锁 |
 | `capabilities.unlockToHome` | 是否支持一步唤醒、上滑解除无密码锁屏并确认桌面；不依赖截图授权 |
+| `capabilities.screenHint` | 手机无障碍服务是否支持显示顶部短提示；不依赖录屏，不需要切换模式 |
 | `guideUrl`、`openapiUrl` | 说明与字段契约的相对路径 |
 
 权限缺失时，Android 11+ 优先在手机远控中开启无障碍服务；更低版本或需要
@@ -256,7 +258,9 @@ MIUI 可能在更新 APK 后重置“锁屏显示”，升级后应重新核对�
 | GET | `/api/v1/drag` | 当前按住状态、最后完成的坐标和自动松开时间 |
 | POST | `/api/v1/actions/text` | 替换当前获得焦点的输入框全部文字 |
 | POST | `/api/v1/actions/global` | BACK / HOME / RECENTS |
+| POST | `/api/v1/actions/volume` | 手机媒体音量增加 / 减少一档，回读实际档位 |
 | POST | `/api/v1/actions/unlock` | 一步唤醒、解除无密码锁屏并确认进入主屏幕 |
+| POST | `/api/v1/actions/hint` | 在被控手机顶部短暂显示一条 AI 提示 |
 | GET / POST | `/api/v1/config/capture` | 读取或调整后续帧采集配置 |
 | GET | `/` | 人工使用的远控网页 |
 
@@ -542,6 +546,58 @@ Content-Type: application/json
 等待会按无障碍变化事件和 200 毫秒补查触发，同时最多 16 个请求，
 等待期间仍可执行动作。命中只是一个时刻的观察，不能保证动画已经稳定。
 优先利用 wait 返回的 ui，减少立即再 GET 一份相同树的请求。
+
+## 手机媒体音量
+
+Web 的“更多 → 设置”提供“手机媒体音量”的减号、实际档位和加号。
+“网页播放声音”单独控制浏览器是否播放采集到的声音；手机媒体音量作用于被控手机的当前媒体输出，
+不调节铃声、闹钟或通话音量，也不承诺改变网页播放响度。
+Android 9 等不支持播放声音采集的手机仍可调节媒体音量。
+
+```http
+POST /api/v1/actions/volume
+Content-Type: application/json
+
+{"requestId":"phone-volume-001","direction":"UP"}
+```
+
+`direction` 为 `UP` 或 `DOWN`，每次请求系统调整一档，不弹出手机系统音量面板。
+成功返回 `200 completed` 和 `mediaVolume`，例如：
+
+```json
+{"requestId":"phone-volume-001","status":"completed","detail":"已读取调整后的媒体音量","mediaVolume":{"available":true,"level":8,"min":0,"max":15,"reason":null}}
+```
+
+以系统回读值为准，不在客户端自行加减显示值；到达上下限或受系统策略限制时可能不变。
+固定音量设备返回 `409 volume_fixed`，系统拒绝返回 `403 volume_access_denied`。
+无需无障碍或录屏授权，APK 的普通音频设置权限随安装授予，不需要额外授权弹窗。
+本轮仅开放手机 APK，电视不可用；旧版服务缺少 `mediaVolume` 字段时隐藏入口。
+
+通过 HTTP 连续操作时逐次发送，WSS / MoQ 使用原有可靠动作通道，不使用移动数据报。
+Web 连点按顺序发送，失败后清空未发送操作并显示原因，不自动重放未确认请求。
+同一 `requestId` 的重复请求只返回缓存结果，不再次调整音量。
+`GET /api/v1/status` 的 `mediaVolume` 提供最新档位，包含物理音量键或其他应用引起的变化。
+
+## 在手机上显示提示
+
+需要用户接手或确认时，可以在控制期间直接显示一条提示，不用切换模式：
+
+```http
+POST /api/v1/actions/hint
+Content-Type: application/json
+
+{"requestId":"ai-hint-001","text":"请在手机上确认蓝牙配对","packageName":"com.android.settings"}
+```
+
+`text` 为 1–120 个字符的纯文本，最多显示两行。`ttlMs` 可省略（默认 4000 毫秒，
+允许 500–10000）；新提示替换旧提示，同一 `requestId` 重试不会重新显示。
+`packageName` 可省略，此时绑定动作执行时的前台应用；已知目标包名时建议传入，
+避免页面切走后继续发旧提示。锁屏、熄屏、切换应用或关闭无障碍会阻止显示或清除已有提示。
+
+可走可信控制网络内的 HTTPS、本机回环 HTTP，或原有 WSS / MoQ 可靠动作通道。
+提示不抢焦点、不拦截触摸、不会替用户操作。`200 completed` 只表示提示已提交显示；
+需要本人确认时，继续用 `/api/v1/ui/wait` 等真实页面变化。全屏截图或视频可能包含
+以「AI 提示」标记的浮层，不应把它当成目标应用的文字。
 
 ## 返回、主页、多任务与采集配置
 

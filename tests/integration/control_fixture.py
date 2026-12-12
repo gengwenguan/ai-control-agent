@@ -73,6 +73,8 @@ def serve_control(handler, fixture, instance):
                             reply(b'{"status":"superseded"}', code=202)
                         else:
                             handler.drag(body)
+                elif path.endswith("/volume") and hasattr(handler, "volume"):
+                    handler.volume(body)
                 else:
                     reply(b'{"status":"submitted"}', code=202)
                 fixture.outstanding -= 1

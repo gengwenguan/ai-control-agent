@@ -79,7 +79,8 @@
     <string name="state_running">运行中</string>
     <string name="state_stopped">已停止</string>
     <string name="accessibility_service_label">手机远控服务</string>
-    <string name="accessibility_service_description">执行明确发起的远程手势、应用启动、文字输入和系统按键操作；按请求读取页面控件、等待页面条件、获取当前屏幕截图，并确认文字写入。</string>
+    <string name="accessibility_service_description">执行明确发起的远程手势、应用启动、文字输入和系统按键操作，显示短暂屏幕提示；按请求读取页面控件、等待页面条件、获取当前屏幕截图，并确认文字写入。</string>
+    <string name="screen_hint_text">AI 提示 · %1$s</string>
     <string name="notification_channel_name">远程控制</string>
     <string name="notification_title">手机远控正在运行</string>
     <string name="notification_text">屏幕捕获和网页控制接口正在运行</string>

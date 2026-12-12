@@ -368,7 +368,7 @@ paths:
         Keep at most one probe in flight and probe only when no actions await receipts
         and the socket has no buffered bytes. A clock probe also satisfies the idle timeout.
         Send UTF-8 text {"path":"/api/v1/actions/...","body":{...}} for tap, swipe,
-        drag, global, unlock, text, node, focus or launch. body has the same fields
+        drag, global, volume, unlock, hint, text, node, focus or launch. body has the same fields
         as its POST endpoint, with requestId and current instanceId required.
         Each message is limited to 16 KiB; send text "ping" every 2 seconds
         (10-second idle read timeout). A dedicated worker executes actions in receipt order.
@@ -842,6 +842,118 @@ paths:
           $ref: "#/components/responses/ControlActionFailure"
         "503":
           $ref: "#/components/responses/ControlActionFailure"
+  /api/v1/actions/volume:
+    post:
+      operationId: adjustMediaVolume
+      summary: Adjust the phone media volume by one system step.
+      description: |
+        Uses AudioManager.adjustStreamVolume(STREAM_MUSIC, direction, 0).
+        Independent of accessibility, screen capture and browser audio playback.
+        Requires the APK's normal MODIFY_AUDIO_SETTINGS permission, without a
+        runtime permission dialog. No system volume overlay is requested.
+        Only phone APK mode is supported. Fixed-volume devices reject adjustments.
+        UP/DOWN do not change ringtone, alarm or in-call volume.
+        Read status.mediaVolume for the current level, including hardware-key changes.
+        Serialize successive adjustments to preserve order on HTTP; WSS and MoQ
+        use the existing reliable action channel, never move datagrams.
+        The returned level is a system observation, not a promise of a one-step
+        change: limits and system policies may leave it unchanged. A repeated
+        requestId returns the original cached result without adjusting again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VolumeRequest"
+      responses:
+        "200":
+          description: Adjustment requested; actual media volume read back from the system.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VolumeResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          description: System policy denied the adjustment (volume_access_denied).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: unsupported_device, volume_fixed, stale service instance or duplicate request in progress.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: volume_unavailable; read status before another adjustment if the result is uncertain.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/actions/hint:
+    post:
+      operationId: showScreenHint
+      summary: Briefly show an AI hint at the top of the controlled phone.
+      description: |
+        Phone accessibility backend with readable windows; no screen capture or mode switch is required.
+        The translucent text does not take focus or consume touches. Only the newest hint is displayed.
+        Its timer starts when displayed. Screen-off, a foreground app change, or accessibility teardown
+        removes it. Locked devices and foreground system windows reject the request.
+        This action is also accepted on the existing reliable WSS and MoQ command channels.
+        A result confirms display was requested successfully, not that the user has read or acted on it.
+        HTTPS POST or loopback HTTP only; a supplied Origin must match the HTTPS host.
+        HTTPS is not caller authentication; keep the control ports on a trusted network.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId, text]
+              properties:
+                requestId:
+                  $ref: "#/components/schemas/RequestId"
+                instanceId:
+                  $ref: "#/components/schemas/InstanceId"
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Plain text after trimming; the on-screen hint is limited to two lines.
+                ttlMs:
+                  type: integer
+                  minimum: 500
+                  maximum: 10000
+                  default: 4000
+                packageName:
+                  type: string
+                  minLength: 1
+                  description: Optional expected foreground package. If omitted, binds to the active app at execution time.
+      responses:
+        "200":
+          $ref: "#/components/responses/ActionResult"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "409":
+          description: Target is not available or device does not support hints.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ActionResult"
+                  - $ref: "#/components/schemas/Problem"
+        "503":
+          description: Accessibility or hint window is unavailable, or the action timed out.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ActionResult"
+                  - $ref: "#/components/schemas/Problem"
   /api/v1/actions/unlock:
     post:
       operationId: unlockToHome
@@ -1654,6 +1766,8 @@ components:
           description: Runtime UiMode television or Leanback/television feature detection.
         capabilities:
           $ref: "#/components/schemas/DeviceCapabilities"
+        mediaVolume:
+          $ref: "#/components/schemas/MediaVolume"
         video:
           type: object
           description: Phone APK video state. Optional on standalone TV Shell; unavailable there.
@@ -1878,6 +1992,9 @@ components:
         playbackAudio:
           type: boolean
           description: Phone playback permissions, recording session and Opus encoder are available; optional on standalone TV Shell.
+        mediaVolume:
+          type: boolean
+          description: Phone media volume can be read and the system does not use fixed volume. Independent of accessibility and playback capture. False in TV mode; absent on older versions.
         coordinateGestures:
           type: boolean
           description: Capture and gestures are active (accessibility API 24+ or shell API 22+).
@@ -1914,6 +2031,55 @@ components:
         unlockToHome:
           type: boolean
           description: Phone API 24+ accessibility gestures and window reads are connected. Secure locks still need user authentication.
+        screenHint:
+          type: boolean
+          description: The phone accessibility backend can show short on-screen hints. Does not require capture; locked or changed foreground screens may reject a request. False in TV mode; absent on older versions.
+    MediaVolume:
+      type: object
+      description: |
+        Media volume observation. Absent on older versions.
+        Fixed-volume phones still report their levels, with available=false.
+        TV or unreadable service returns available=false and a reason; unavailable
+        numeric fields are null. System policy can still reject a later adjustment.
+      required: [available, level, min, max, reason]
+      properties:
+        available:
+          type: boolean
+        level:
+          type: integer
+          nullable: true
+          minimum: 0
+        min:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: System media minimum; 0 before Android 9.
+        max:
+          type: integer
+          nullable: true
+          minimum: 0
+        reason:
+          type: string
+          nullable: true
+    VolumeRequest:
+      type: object
+      required: [requestId, direction]
+      properties:
+        instanceId:
+          $ref: "#/components/schemas/InstanceId"
+        requestId:
+          $ref: "#/components/schemas/RequestId"
+        direction:
+          type: string
+          enum: [UP, DOWN]
+    VolumeResult:
+      allOf:
+        - $ref: "#/components/schemas/ActionResult"
+        - type: object
+          required: [mediaVolume]
+          properties:
+            mediaVolume:
+              $ref: "#/components/schemas/MediaVolume"
     DeviceState:
       type: object
       description: System state at observation time, independent of capture. Deduplicated action responses retain their original state; GET status returns a fresh observation. An asleep phone may still return an old latest frame.

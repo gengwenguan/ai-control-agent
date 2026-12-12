@@ -2,6 +2,7 @@ package site.gwghome.aicontrol.server
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.media.AudioManager
 import android.os.Build
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
@@ -75,6 +76,8 @@ class ControlHttpServer(
     private val appContext = context.applicationContext ?: context
     private val profile = DeviceProfile.detect(appContext)
     private val appCatalog = AppCatalog(appContext)
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val volumeLock = Any()
     private val actionLock = Any()
     private val inFlightRequestIds = mutableSetOf<String>()
     private val completedActions = LinkedHashMap<String, ApiResult>()
@@ -213,6 +216,16 @@ class ControlHttpServer(
             session.method == Method.GET && path == "/api/v1/openapi.yaml" ->
                 assetResponse("openapi.yaml", "application/yaml; charset=utf-8")
             session.method == Method.POST && path in ACTION_PATHS -> {
+                if (path == SCREEN_HINT_PATH) {
+                    val socket = connectionSocket.get()
+                    val origin = session.headers["origin"]
+                    val secure = socket is javax.net.ssl.SSLSocket
+                    if ((!secure && socket?.inetAddress?.isLoopbackAddress != true) ||
+                        (origin != null && (!secure || origin != "https://${session.headers["host"]}"))) {
+                        throw ApiProblem(Response.Status.FORBIDDEN, "hint_transport_required",
+                            "屏幕提示需要可信控制网络内的 HTTPS 或本机回环连接")
+                    }
+                }
                 val body = readJsonBody(session)
                 apiResultResponse(executeOnce(requireRequestId(body)) { executeAction(path, body) })
             }
@@ -279,6 +292,7 @@ class ControlHttpServer(
         val schedule = demand?.schedule()
         val capture = frameStore.status()
         val captureAvailable = demand?.isAvailable ?: capture.projectionActive
+        val mediaVolume = mediaVolumeJson()
         return JSONObject()
             .put("service", SERVICE_NAME)
             .put("instanceId", instanceId)
@@ -293,6 +307,7 @@ class ControlHttpServer(
                     .put("screenCapture", captureAvailable)
                     .put("screenVideo", !profile.isTv && videoStream?.invoke() != null && capture.projectionActive)
                     .put("playbackAudio", audioUnavailableReason() == null)
+                    .put("mediaVolume", mediaVolume.getBoolean("available"))
                     .put("coordinateGestures", captureAvailable && backend.isGestureAvailable)
                     .put("continuousDrag", captureAvailable && backend.isDragAvailable)
                     .put("maxTouchPoints", backend.maxTouchPoints)
@@ -304,9 +319,11 @@ class ControlHttpServer(
                     .put("appLaunch", backend.isConnected)
                     .put("textInput", backend.isTextInputAvailable)
                     .put("globalActions", backend.isConnected)
-                    .put("unlockToHome", !profile.isTv && backend.isUnlockAvailable),
+                    .put("unlockToHome", !profile.isTv && backend.isUnlockAvailable)
+                    .put("screenHint", !profile.isTv && backend.isScreenHintAvailable),
             )
             .put("deviceState", deviceStateJson())
+            .put("mediaVolume", mediaVolume)
             .put("authenticationRequired", false)
             .put("https", httpsStatus?.invoke() ?: JSONObject()
                 .put("enabled", false).put("active", false).put("port", 9443).put("state", "unavailable"))
@@ -863,6 +880,53 @@ class ControlHttpServer(
             .put("keyguardSecure", state.keyguardSecure)
     }
 
+    private fun mediaVolumeJson(): JSONObject = synchronized(volumeLock) {
+        val result = JSONObject().put("available", false)
+            .put("level", JSONObject.NULL).put("min", JSONObject.NULL).put("max", JSONObject.NULL)
+        if (profile.isTv) return@synchronized result.put("reason", "手机媒体音量控制不适用于电视")
+        val manager = audioManager
+            ?: return@synchronized result.put("reason", "手机音量服务不可用")
+        try {
+            result.put("level", manager.getStreamVolume(AudioManager.STREAM_MUSIC))
+                .put("min", if (Build.VERSION.SDK_INT >= 28) manager.getStreamMinVolume(AudioManager.STREAM_MUSIC) else 0)
+                .put("max", manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                .put("available", !manager.isVolumeFixed)
+                .put("reason", if (manager.isVolumeFixed) "当前设备使用固定音量，无法调节" else JSONObject.NULL)
+        } catch (_: RuntimeException) {
+            result.put("reason", "无法读取手机媒体音量")
+        }
+    }
+
+    private fun mediaVolumeResult(body: JSONObject): ApiResult = synchronized(volumeLock) {
+        val requestId = requireRequestId(body)
+        val direction = when (body.requireStrictString("direction")) {
+            "UP" -> AudioManager.ADJUST_RAISE
+            "DOWN" -> AudioManager.ADJUST_LOWER
+            else -> throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_volume_direction", "direction 必须为 UP 或 DOWN")
+        }
+        if (profile.isTv) {
+            throw ApiProblem(Response.Status.CONFLICT, "unsupported_device", "媒体音量控制仅在手机模式开放")
+        }
+        val manager = audioManager
+            ?: throw ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "volume_unavailable", "手机音量服务不可用")
+        try {
+            if (manager.isVolumeFixed) {
+                throw ApiProblem(Response.Status.CONFLICT, "volume_fixed", "当前设备使用固定音量，无法调节")
+            }
+            // Select media explicitly, independently of the foreground app; no system volume overlay.
+            manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
+        } catch (_: SecurityException) {
+            throw ApiProblem(Response.Status.FORBIDDEN, "volume_access_denied", "系统不允许调整媒体音量")
+        }
+        val volume = mediaVolumeJson()
+        if (!volume.getBoolean("available")) {
+            throw ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "volume_unavailable", "无法确认手机媒体音量，请读取状态后再操作")
+        }
+        ApiResult(Response.Status.OK, JSONObject()
+            .put("requestId", requestId).put("status", "completed")
+            .put("detail", "已读取调整后的媒体音量").put("mediaVolume", volume).toString())
+    }
+
     private fun unlockResult(body: JSONObject): ApiResult {
         val requestId = requireRequestId(body)
         return run {
@@ -873,6 +937,29 @@ class ControlHttpServer(
             val result = actionResult(requestId, outcome)
             result.copy(body = JSONObject(result.body).put("deviceState", deviceStateJson()).toString())
         }
+    }
+
+    private fun screenHintResult(body: JSONObject): ApiResult {
+        val requestId = requireRequestId(body)
+        if (profile.isTv) {
+            throw ApiProblem(Response.Status.CONFLICT, "unsupported_device", "屏幕提示仅支持手机")
+        }
+        val text = body.requireStrictString("text").trim()
+        if (text.codePointCount(0, text.length) !in 1..120) {
+            throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_hint_text", "提示文字必须包含 1 到 120 个字符")
+        }
+        val ttlMs = if (body.has("ttlMs")) {
+            when (val ttl = body.get("ttlMs")) {
+                is Int -> ttl.toLong()
+                is Long -> ttl
+                else -> 0L
+            }
+        } else 4_000L
+        if (ttlMs !in 500L..10_000L) {
+            throw ApiProblem(Response.Status.BAD_REQUEST, "invalid_hint_ttl", "ttlMs 必须为 500 到 10000 的整数")
+        }
+        val packageName = body.optionalUiString("packageName", allowEmpty = false)
+        return actionResult(requestId, awaitAction(backend.showScreenHint(text, ttlMs, packageName)))
     }
 
     private fun dragStatusResponse(): Response {
@@ -1110,7 +1197,9 @@ class ControlHttpServer(
         "/api/v1/actions/swipe" -> swipeResult(body)
         "/api/v1/actions/drag" -> dragResult(body, immediateIfUnchanged)
         "/api/v1/actions/global" -> globalActionResult(body)
+        "/api/v1/actions/volume" -> mediaVolumeResult(body)
         "/api/v1/actions/unlock" -> unlockResult(body)
+        SCREEN_HINT_PATH -> screenHintResult(body)
         "/api/v1/actions/text" -> textInputResult(body)
         "/api/v1/actions/node" -> nodeActionResult(body)
         "/api/v1/actions/focus" -> focusActionResult(body)
@@ -1443,13 +1532,14 @@ class ControlHttpServer(
         private const val SERVICE_NAME = "phone-control"
         private const val GUIDE_PATH = "/api/v1/guide"
         private const val LAUNCH_APP_PATH = "/api/v1/actions/launch"
+        private const val SCREEN_HINT_PATH = "/api/v1/actions/hint"
         private const val WEB_ASSET_NONCE = "cGhvbmUtY29udHJvbA=="
         private const val WEB_CSS_MARKER = "/*__PHONE_APP_CSS__*/"
         private const val WEB_JS_MARKER = "/*__PHONE_APP_JS__*/"
         private val FRAME_PATH_REGEX = Regex("^/api/v1/frames/(\\d+)\\.jpg$")
         private val REQUEST_ID_REGEX = Regex("^[A-Za-z0-9._:-]{1,128}$")
-        private val ACTION_PATHS = setOf("tap", "swipe", "drag", "global", "unlock", "text", "node", "focus", "launch")
-            .map { "/api/v1/actions/$it" }.toSet()
+        private val ACTION_PATHS = setOf("tap", "swipe", "drag", "global", "volume", "unlock", "text", "node", "focus", "launch")
+            .map { "/api/v1/actions/$it" }.toSet() + SCREEN_HINT_PATH
         private const val MAX_REQUEST_BYTES = 16 * 1024L
         private const val MAX_COMPLETED_ACTIONS = 256
         private const val MIN_JPEG_QUALITY = 20

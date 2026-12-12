@@ -73,6 +73,9 @@ object AccessibilityBridge : ControlBackend {
     override val isUnlockAvailable: Boolean
         get() = isGestureAvailable && isUiAvailable
 
+    override val isScreenHintAvailable: Boolean
+        get() = isUiAvailable
+
     override val dragInfo: DragInfo?
         get() = dragController?.info
 
@@ -126,6 +129,17 @@ object AccessibilityBridge : ControlBackend {
 
     override fun unlockToHome(): ActionFuture<ActionOutcome> =
         enqueue(UnlockAction(ActionFuture()))
+
+    override fun showScreenHint(text: String, ttlMs: Long, packageName: String?): ActionFuture<ActionOutcome> {
+        val future = ActionFuture<ActionOutcome>()
+        mainHandler.post {
+            if (!future.isCancelled) future.complete(
+                service?.screenHint?.show(text, ttlMs, packageName)
+                    ?: ActionOutcome(ActionResultCode.UNAVAILABLE, "请先连接手机无障碍服务", "hint_unavailable"),
+            )
+        }
+        return future
+    }
 
     override fun launchApp(intent: Intent): ActionFuture<ActionOutcome> =
         enqueue(LaunchAction(intent, ActionFuture()))

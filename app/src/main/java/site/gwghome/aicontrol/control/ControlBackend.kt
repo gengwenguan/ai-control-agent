@@ -14,6 +14,7 @@ interface ControlBackend {
     /** New presses before all pointers lift; null means no cumulative limit. */
     val maxTouchStarts: Int? get() = null
     val isUnlockAvailable: Boolean get() = false
+    val isScreenHintAvailable: Boolean get() = false
     val dragInfo: DragInfo?
     fun observeUi(): ActionFuture<UiSnapshot>
     fun waitForUi(condition: UiWaitCondition, timeoutMs: Long): ActionFuture<UiWaitResult>
@@ -23,6 +24,10 @@ interface ControlBackend {
     fun unlockToHome(): ActionFuture<ActionOutcome> = ActionFuture<ActionOutcome>().apply {
         complete(ActionOutcome(ActionResultCode.UNAVAILABLE, "当前后端不支持唤醒解锁", "unlock_unavailable"))
     }
+    fun showScreenHint(text: String, ttlMs: Long, packageName: String?): ActionFuture<ActionOutcome> =
+        ActionFuture<ActionOutcome>().apply {
+            complete(ActionOutcome(ActionResultCode.UNAVAILABLE, "当前后端不支持屏幕提示", "hint_unavailable"))
+        }
     fun launchApp(intent: Intent): ActionFuture<ActionOutcome>
     fun setText(text: String, packageName: String?): ActionFuture<ActionOutcome>
     fun drag(command: DragCommand): ActionFuture<ActionOutcome>

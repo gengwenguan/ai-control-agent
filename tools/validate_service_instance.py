@@ -42,7 +42,7 @@ def main():
         assert image.read().startswith(b"\xff\xd8")
     wrong = args.old_instance or str(uuid.uuid4())
     assert wrong != current, "Service did not restart"
-    actions = ["tap", "swipe", "drag", "global", "focus", "node", "text", "launch", "unlock"]
+    actions = ["tap", "swipe", "drag", "global", "focus", "node", "text", "launch", "unlock", "volume"]
     for action in actions:
         result, headers = api("actions/" + action, {"requestId": str(uuid.uuid4()),
                                                    "instanceId": wrong}, code=409)

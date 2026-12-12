@@ -47,6 +47,11 @@
     videoStatus: document.querySelector("#videoStatus"),
     audioToggle: document.querySelector("#audioToggle"),
     audioStatus: document.querySelector("#audioStatus"),
+    mediaVolumeRow: document.querySelector("#mediaVolumeRow"),
+    mediaVolumeValue: document.querySelector("#mediaVolumeValue"),
+    mediaVolumeStatus: document.querySelector("#mediaVolumeStatus"),
+    volumeDown: document.querySelector("#volumeDown"),
+    volumeUp: document.querySelector("#volumeUp"),
     screenEmpty: document.querySelector("#screenEmpty"),
     touchMarker: document.querySelector("#touchMarker"),
     swipeMode: document.querySelector("#swipeMode"),
@@ -99,6 +104,11 @@
     audioEnabled: true,
     audioContext: null,
     audio: null,
+    mediaVolume: null,
+    volumeQueue: [],
+    volumeBusy: false,
+    volumeRevision: 0,
+    volumeError: "",
     objectUrl: null,
     pointerStart: null,
     framePollPromise: null,
@@ -494,6 +504,7 @@
   }
 
   function renderViewerStatus() {
+    renderMediaVolume();
     const blocked = frameBlocked();
     const wakeAvailable = screenWakeAvailable();
     elements.screenShell.dataset.blocked = String(blocked);
@@ -654,6 +665,8 @@
       return;
     }
     state.pollingStatus = true;
+    const volumeRevision = state.volumeRevision;
+    const volumeWasBusy = state.volumeBusy;
     try {
       const startedAt = performance.now();
       const response = await apiFetch("/api/v1/status");
@@ -685,6 +698,9 @@
       state.controlReady = controlReady;
       state.captureReady = captureReady;
       state.isTv = status.deviceType === "tv";
+      if (!volumeWasBusy && !state.volumeBusy && volumeRevision === state.volumeRevision) {
+        state.mediaVolume = status.mediaVolume ?? null;
+      }
       state.controlBackend = status.controlBackend;
       state.deviceState = status.deviceState ?? null;
       if (screenNeedsUnlock()) clearLocalPointer();
@@ -2661,6 +2677,55 @@
     startAudio();
     renderAudioStatus();
   });
+
+  function renderMediaVolume() {
+    const volume = state.mediaVolume;
+    const visible = !state.isTv && volume !== null;
+    elements.mediaVolumeRow.hidden = !visible;
+    elements.mediaVolumeStatus.hidden = !visible;
+    elements.mediaVolumeValue.textContent = Number.isInteger(volume?.level) && Number.isInteger(volume?.max)
+      ? `${volume.level} / ${volume.max}` : "—";
+    const available = visible && state.statusConnected && volume?.available;
+    elements.volumeDown.disabled = !available || (!state.volumeBusy && volume.level <= volume.min);
+    elements.volumeUp.disabled = !available || (!state.volumeBusy && volume.level >= volume.max);
+    elements.mediaVolumeStatus.textContent = state.volumeError || (!state.statusConnected ? "连接中断，暂时无法调节"
+      : volume?.reason) || "调整被控手机的媒体音量，每次一档。";
+  }
+
+  async function adjustMediaVolume(direction) {
+    if (!state.statusConnected || state.isTv || !state.mediaVolume?.available) return;
+    state.volumeQueue.push(direction);
+    state.volumeRevision++;
+    if (state.volumeBusy) return;
+    state.volumeBusy = true;
+    state.volumeError = "";
+    const generation = state.generation;
+    renderMediaVolume();
+    try {
+      while (state.volumeQueue.length) {
+        if (generation !== state.generation) throw serviceRestartedError();
+        const response = await apiFetch("/api/v1/actions/volume", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({requestId: requestId(), direction: state.volumeQueue.shift()}),
+        });
+        if (!response.ok) throw new Error(await readProblem(response));
+        const result = await response.json();
+        state.mediaVolume = result.mediaVolume;
+        renderMediaVolume();
+      }
+    } catch (error) {
+      // An unconfirmed adjustment must not be replayed, including queued clicks.
+      state.volumeQueue.length = 0;
+      state.volumeError = error.message;
+    } finally {
+      state.volumeBusy = false;
+      renderMediaVolume();
+    }
+  }
+
+  elements.volumeDown.addEventListener("click", () => void adjustMediaVolume("DOWN"));
+  elements.volumeUp.addEventListener("click", () => void adjustMediaVolume("UP"));
 
   function showModeNotice(message, error = false, durationMs = 2500) {
     window.clearTimeout(state.modeNoticeTimer);
