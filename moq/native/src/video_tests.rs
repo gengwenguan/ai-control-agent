@@ -15,7 +15,7 @@ fn unit(timestamp: u64, key: bool) -> Result<AccessUnit> {
 
 #[tokio::test]
 async fn delayed_consumer_drains_intact_gop_before_a_new_idr() -> Result<()> {
-    let mut publication = Publication::new("video-fixture", None)?;
+    let mut publication = Publication::new("video-fixture", None, false)?;
     let mut reader = publication
         .video
         .subscribe(track::Subscription::default())

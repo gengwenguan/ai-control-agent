@@ -2,6 +2,7 @@ package site.gwghome.aicontrol.server
 
 import android.util.Log
 import org.json.JSONObject
+import site.gwghome.aicontrol.capture.AudioStream
 import site.gwghome.aicontrol.capture.VideoStream
 import site.gwghome.aicontrol.certificates.CertificateMaterial
 import site.gwghome.aicontrol.control.ControlBackend
@@ -13,6 +14,7 @@ internal class MoqVideoController(
     private val server: ControlHttpServer,
     private val backend: ControlBackend,
     private val stream: () -> VideoStream?,
+    private val audio: () -> AudioStream?,
 ) {
     private val namespace = "ai-control/$instanceId/screen"
     @Volatile private var listener: Listener? = null
@@ -61,7 +63,7 @@ internal class MoqVideoController(
         val current = listener?.takeIf { it.alive } ?: return null
         if (host != "${current.domain}:${ControlHttpsServer.PORT}" || origin != "https://$host") return null
         val token = UUID.randomUUID().toString()
-        if (!MoqNative.issue(current.handle, token, UUID.randomUUID().toString())) return null
+        if (!MoqNative.issue(current.handle, token, UUID.randomUUID().toString(), audio() != null)) return null
         return JSONObject().put("ticket", token).put("expiresInMs", 10_000).put("instanceId", instanceId)
     }
 
@@ -75,6 +77,8 @@ internal class MoqVideoController(
         private val videoPeers = mutableSetOf<String>()
         private var source: VideoStream? = null
         private var subscription: VideoStream.Subscription? = null
+        private val audioPeers = mutableSetOf<String>()
+        private var audioSubscription: AudioStream.Subscription? = null
 
         fun start() {
             Thread(::run, "screen-moq-events").apply { isDaemon = true; start() }
@@ -95,6 +99,7 @@ internal class MoqVideoController(
                         "command" -> controls[id]?.receive(event.getString("message"))
                         "dragMove" -> controls[id]?.receiveMove(event.getString("message"))
                         "video" -> if (event.getBoolean("active")) openVideo(id) else releaseVideo(id)
+                        "audio" -> updateAudio(id, event.getBoolean("active"))
                         "keyFrame" -> source?.requestKeyFrame()
                         "closed" -> {
                             val reason = event.optString("reason", "unknown")
@@ -111,6 +116,7 @@ internal class MoqVideoController(
                 Log.w("ScreenMoQ", "MoQ listener ended", error)
             } finally {
                 subscription?.close()
+                audioSubscription?.close()
                 controls.values.forEach { it.close() }
                 viewers = 0
                 MoqNative.stop(handle)
@@ -160,10 +166,37 @@ internal class MoqVideoController(
             } else subscription?.setViewers(videoPeers.size)
         }
 
+        private fun updateAudio(id: String, active: Boolean) {
+            if (!active) {
+                if (audioPeers.remove(id) && audioPeers.isEmpty()) {
+                    audioSubscription?.close()
+                    audioSubscription = null
+                }
+                return
+            }
+            if (id !in controls || !audioPeers.add(id) || audioSubscription?.closed == false) return
+            val source = audio() ?: return
+            val queue = runCatching { source.subscribe {} }.getOrNull() ?: return
+            audioSubscription = queue
+            Thread({
+                try {
+                    while (!queue.closed && alive) {
+                        val packet = queue.next() ?: continue
+                        if (!queue.closed && System.nanoTime() / 1_000 - packet.timestampUs <= 250_000) {
+                            MoqNative.publishAudio(handle, packet.timestampUs, packet.packet(instanceId))
+                        }
+                    }
+                } finally {
+                    queue.close()
+                }
+            }, "audio-moq-publisher").apply { isDaemon = true; start() }
+        }
+
         private fun closePeer(id: String) {
             controls.remove(id)?.close()
             MoqNative.closePeer(handle, id)
             releaseVideo(id)
+            updateAudio(id, false)
         }
     }
 

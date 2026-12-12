@@ -2,12 +2,10 @@ package site.gwghome.aicontrol.server
 
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoWSD
-import org.json.JSONObject
 import android.util.Log
 import site.gwghome.aicontrol.capture.AudioStream
 import java.io.IOException
 import java.net.Socket
-import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,15 +45,7 @@ internal class AudioWebSocket(
                         val audio = viewer.next() ?: continue
                         val now = System.nanoTime()
                         if (now / 1_000 - audio.timestampUs > 250_000) continue
-                        val sequence = window.sent(now)
-                        val header = JSONObject().put("type", "audio").put("version", 1)
-                            .put("sequence", sequence.toString()).put("instanceId", instanceId)
-                            .put("generation", audio.generation.toString())
-                            .put("timestampUs", audio.timestampUs.toString())
-                            .put("codec", "opus").put("sampleRate", 48_000).put("channels", 2)
-                            .toString().toByteArray(Charsets.UTF_8)
-                        send(ByteBuffer.allocate(4 + header.size + audio.data.size)
-                            .putInt(header.size).put(header).put(audio.data).array())
+                        send(audio.packet(instanceId, window.sent(now)))
                     }
                 } catch (error: Exception) {
                     disconnect("send_failure", error)

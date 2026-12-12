@@ -2070,13 +2070,13 @@
   }
 
   function stopVideo(keepAudio = false) {
+    const video = state.video;
+    if (!keepAudio || video?.type === "moq" || state.screenMode === "moq") stopAudio();
     if (!keepAudio) {
-      stopAudio();
       state.moqRecoveryDeadline = 0;
     }
     window.clearTimeout(state.videoRetryTimer);
     state.videoRetryTimer = null;
-    const video = state.video;
     if (video || inVideoMode()) resetLiveMetrics();
     state.video = null;
     if (video) {
@@ -2328,6 +2328,8 @@
           } else if (event.commandType === "action") diagnostics?.record("moq", event);
         }});
       if (state.video !== video || dial.signal.aborted) { session.close(); return; }
+      video.subscribeAudio = session.subscribeAudio ?? null;
+      startAudio();
       video.key = () => session.requestKey();
       video.ack = (timestamp) => session.send({type: "videoConsumed", timestampUs: String(timestamp)});
       void session.closed.then((reason) => fail(reason), fail);
@@ -2524,7 +2526,7 @@
     if (audio) {
       clearInterval(audio.heartbeat);
       clearInterval(audio.watchdog);
-      audio.socket.close();
+      audio.close();
       if (audio.decoder?.state !== "closed") audio.decoder?.close();
       audio.sources.forEach((source) => { source.onended = null; source.stop(); source.disconnect(); });
       audio.sources.clear();
@@ -2538,14 +2540,15 @@
   }
 
   function audioFailure(message) {
-    state.audioEnabled = false;
+    // The next MoQ session should honor the user's sound preference.
+    if (state.video?.type !== "moq") state.audioEnabled = false;
     state.audioError = message;
     stopAudio();
   }
 
   function acknowledgeAudio(audio, sequence) {
-    if (state.audio === audio && audio.socket.readyState === WebSocket.OPEN && sequence > audio.acknowledged) {
-      audio.socket.send(`ack:${sequence}`);
+    if (state.audio === audio && audio.ack && sequence > audio.acknowledged) {
+      audio.ack(sequence);
       audio.acknowledged = sequence;
     }
   }
@@ -2587,7 +2590,13 @@
   }
 
   function startAudio() {
-    if (!state.audioEnabled || !state.audioAvailable || !state.video || document.hidden) return;
+    const video = state.video;
+    if (!state.audioEnabled || !state.audioAvailable || !video || document.hidden) return;
+    if (video.subscribeAudio === null) {
+      state.audioError = "此 MoQ 会话未提供声音";
+      renderAudioStatus();
+      return;
+    }
     try {
       const context = state.audioContext ||= new AudioContext({latencyHint: "interactive", sampleRate: 48000});
       if (context.state !== "running") {
@@ -2598,72 +2607,91 @@
         }, renderAudioStatus);
         return;
       }
-      if (!state.audio) connectAudio();
+      if (video.type === "moq" && !video.subscribeAudio) return;
+      if (!state.audio) connectAudio(video);
       else renderAudioStatus();
     } catch (error) {
       audioFailure(`浏览器无法开启声音：${error.message}`);
     }
   }
 
-  function connectAudio() {
-    const socket = new WebSocket(`wss://${location.host}/api/v1/screen/audio`);
-    socket.binaryType = "arraybuffer";
-    const audio = {socket, decoder: null, generation: null, configuring: false, sources: new Set(),
+  function connectAudio(video) {
+    const audio = {decoder: null, generation: null, configuring: false, sources: new Set(),
       metadata: [], acknowledged: 0, nextTime: 0, lastPacket: performance.now()};
+    const failed = (message) => { if (state.audio === audio) audioFailure(message); };
+    if (video.type === "moq") {
+      const subscription = video.subscribeAudio((packet) => consumeAudioPacket(audio, packet));
+      audio.close = subscription.close;
+      void subscription.read().then(
+        () => failed("MoQ 声音轨已停止，可重新开启声音"),
+        (error) => failed(`MoQ 声音不可用：${error.message}`),
+      );
+    } else {
+      const socket = new WebSocket(`wss://${location.host}/api/v1/screen/audio`);
+      socket.binaryType = "arraybuffer";
+      audio.close = () => socket.close();
+      audio.ack = (sequence) => { if (socket.readyState === WebSocket.OPEN) socket.send(`ack:${sequence}`); };
+      audio.heartbeat = setInterval(() => { if (socket.readyState === WebSocket.OPEN) socket.send("ping"); }, 2000);
+      socket.onerror = () => failed("声音连接失败，请检查手机授权后重新开启");
+      socket.onclose = () => failed("声音连接已断开，可重新开启");
+      socket.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) void consumeAudioPacket(audio, new Uint8Array(event.data));
+        else failed("声音数据格式错误");
+      };
+    }
     state.audio = audio;
+    state.audioError = "";
     renderAudioStatus();
     elements.audioStatus.textContent = "声音连接中…";
-    audio.heartbeat = setInterval(() => { if (socket.readyState === WebSocket.OPEN) socket.send("ping"); }, 2000);
     audio.watchdog = setInterval(() => {
-      if (state.audio === audio && performance.now() - audio.lastPacket > 4000) audioFailure("声音传输已停止，请重新开启声音");
+      if (performance.now() - audio.lastPacket > 4000) failed("声音传输已停止，请重新开启声音");
     }, 500);
-    socket.onerror = () => { if (state.audio === audio) audioFailure("声音连接失败，请检查手机授权后重新开启"); };
-    socket.onclose = () => { if (state.audio === audio) audioFailure("声音连接已断开，可重新开启"); };
-    socket.onmessage = async (event) => {
-      if (state.audio !== audio) return;
-      try {
-        const packet = event.data;
-        if (!(packet instanceof ArrayBuffer) || packet.byteLength < 5) throw new Error("声音数据格式错误");
-        const length = new DataView(packet).getUint32(0);
-        if (length > 4096 || length + 4 >= packet.byteLength) throw new Error("声音帧头错误");
-        const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(packet, 4, length)));
-        const sequence = Number(meta.sequence), timestamp = Number(meta.timestampUs);
-        if (meta.type !== "audio" || meta.version !== 1 || meta.codec !== "opus" ||
-            meta.sampleRate !== 48000 || meta.channels !== 2 ||
-            !Number.isSafeInteger(sequence) || sequence <= 0 || !Number.isSafeInteger(timestamp) || timestamp < 0) {
-          throw new Error("声音协议不支持");
-        }
-        observeInstance(meta.instanceId);
-        if (state.audio !== audio) return;
-        audio.lastPacket = performance.now();
-        if (meta.generation !== audio.generation) {
-          audio.generation = meta.generation;
-          audio.configuring = true;
-          audio.metadata.length = 0;
-          if (audio.decoder?.state !== "closed") audio.decoder?.close();
-          acknowledgeAudio(audio, sequence);
-          const support = await AudioDecoder.isConfigSupported({codec: "opus", sampleRate: 48000, numberOfChannels: 2});
-          if (state.audio !== audio) return;
-          if (!support.supported) throw new Error("浏览器不支持 Opus 解码");
-          audio.decoder = new AudioDecoder({
-            error: (error) => { if (state.audio === audio) audioFailure(`声音解码失败：${error.message}`); },
-            output: (data) => playAudio(audio, data),
-          });
-          audio.decoder.configure(support.config);
-          audio.configuring = false;
-          return;
-        }
-        if (audio.configuring || audio.decoder.decodeQueueSize >= 8 || audio.metadata.length >= 8) {
-          acknowledgeAudio(audio, sequence);
-          return;
-        }
-        audio.metadata.push({timestamp, sequence, receivedAt: performance.now()});
-        audio.decoder.decode(new EncodedAudioChunk({type: "key", timestamp,
-          data: new Uint8Array(packet, 4 + length)}));
-      } catch (error) {
-        if (state.audio === audio) audioFailure(error.message);
+  }
+
+  async function consumeAudioPacket(audio, packet) {
+    if (state.audio !== audio) return;
+    try {
+      if (packet.byteLength < 5) throw new Error("声音数据格式错误");
+      const length = new DataView(packet.buffer, packet.byteOffset, packet.byteLength).getUint32(0);
+      if (length > 4096 || length + 4 >= packet.byteLength) throw new Error("声音帧头错误");
+      const meta = JSON.parse(new TextDecoder().decode(packet.subarray(4, 4 + length)));
+      const sequence = Number(meta.sequence), timestamp = Number(meta.timestampUs);
+      if (meta.type !== "audio" || meta.version !== 1 || meta.codec !== "opus" ||
+          meta.sampleRate !== 48000 || meta.channels !== 2 ||
+          (audio.ack && (!Number.isSafeInteger(sequence) || sequence <= 0)) ||
+          !Number.isSafeInteger(timestamp) || timestamp < 0) {
+        throw new Error("声音协议不支持");
       }
-    };
+      observeInstance(meta.instanceId);
+      if (state.audio !== audio) return;
+      audio.lastPacket = performance.now();
+      if (meta.generation !== audio.generation) {
+        audio.generation = meta.generation;
+        audio.configuring = true;
+        audio.metadata.length = 0;
+        if (audio.decoder?.state !== "closed") audio.decoder?.close();
+        acknowledgeAudio(audio, sequence);
+        const support = await AudioDecoder.isConfigSupported({codec: "opus", sampleRate: 48000, numberOfChannels: 2});
+        if (state.audio !== audio) return;
+        if (!support.supported) throw new Error("浏览器不支持 Opus 解码");
+        audio.decoder = new AudioDecoder({
+          error: (error) => { if (state.audio === audio) audioFailure(`声音解码失败：${error.message}`); },
+          output: (data) => playAudio(audio, data),
+        });
+        audio.decoder.configure(support.config);
+        audio.configuring = false;
+        return;
+      }
+      if (audio.configuring || audio.decoder.decodeQueueSize >= 8 || audio.metadata.length >= 8) {
+        acknowledgeAudio(audio, sequence);
+        return;
+      }
+      audio.metadata.push({timestamp, sequence, receivedAt: performance.now()});
+      audio.decoder.decode(new EncodedAudioChunk({type: "key", timestamp,
+        data: packet.subarray(4 + length)}));
+    } catch (error) {
+      if (state.audio === audio) audioFailure(error.message);
+    }
   }
 
   elements.audioToggle.addEventListener("click", () => {

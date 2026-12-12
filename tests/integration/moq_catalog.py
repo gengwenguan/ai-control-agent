@@ -319,10 +319,28 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
         if (fastError) throw fastError;
         const refreshMs = keys.at(-1) - requestedAt;
         if (refreshMs > 650 || refreshMs < 0) throw new Error(`IDR not driven by refresh (${refreshMs} ms)`);
+        const audioPackets = [];
+        const audio = fast.subscribeAudio((packet) => {
+            const length = new DataView(packet.buffer, packet.byteOffset, packet.byteLength).getUint32(0);
+            const meta = JSON.parse(resultText.decode(packet.subarray(4, 4 + length)));
+            if (meta.codec !== "opus" || meta.type !== "audio" || meta.sequence !== undefined ||
+                packet.subarray(4 + length).join(",") !== "248,255,254") throw new Error("invalid Opus envelope");
+            audioPackets.push(Number(meta.timestampUs));
+        });
+        const reading = audio.read();
+        await Promise.race([reading, waitFor(() => audioPackets.length >= 4, "no MoQ audio packets")]);
+        audio.close();
+        await deadline(reading, "audio subscription did not close");
+        await waitFor(() => results.some(r => r.type === "fixtureAudio" && !r.active), "mute did not release device demand");
+        if (audioPackets.length < 4 || audioPackets.some((pts, i) => i > 0 && pts <= audioPackets[i-1]) ||
+            JSON.stringify(results.filter(r => r.type === "fixtureAudio").map(r => r.active)) !== "[true,false]") {
+            throw new Error("audio track demand or timestamps incorrect");
+        }
         results.splice(1);
         // Use the fixture's ten-second tickets before the long fault cases.
         await deadline(denied("fast-ticket"), "replayed ticket did not close");
         slow = await connect("slow-ticket");
+        if (slow.subscribeAudio) throw new Error("audio advertised without capture capability");
         const slowResults = [];
         void slow.readResults((result) => slowResults.push(result)).catch(() => {});
         void slow.readVideo(() => {}, () => {}).catch(() => {});

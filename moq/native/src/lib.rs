@@ -22,6 +22,8 @@ pub const VERSION: &str = "moq-transport-22";
 pub const ENDPOINT: &str = "/api/v1/moq";
 pub const VIDEO: &str = "video";
 pub const FRAME_FORMAT: &str = "ai-control.screen.v1";
+pub const AUDIO: &str = "audio";
+const AUDIO_FORMAT: &str = "ai-control.audio.v1";
 
 const VIDEO_MAX_AGE: Duration = Duration::from_millis(500);
 const RESULTS_MAX_AGE: Duration = Duration::from_secs(3);
@@ -136,6 +138,7 @@ pub struct Publication {
     pub origin: origin::Producer,
     pub catalog: track::Producer,
     pub video: track::Producer,
+    pub audio: Option<track::Producer>,
     pub results: Option<track::Producer>,
     control: Option<ControlCatalog>,
     catalog_index: u64,
@@ -143,7 +146,7 @@ pub struct Publication {
 }
 
 impl Publication {
-    pub fn new(namespace: &str, control: Option<ControlCatalog>) -> Result<Self> {
+    pub fn new(namespace: &str, control: Option<ControlCatalog>, audio: bool) -> Result<Self> {
         let mut options = origin::Config::default();
         // The SDK shares one pool across tracks. Idle reclamation must not
         // remove a result before the ordered reader gets a chance to FETCH it.
@@ -188,11 +191,24 @@ impl Publication {
                     .context("create results track")
             })
             .transpose()?;
+        let audio = audio
+            .then(|| {
+                broadcast
+                    .create_track(
+                        AUDIO,
+                        track::Info::default()
+                            .with_timescale(Timescale::MICRO)
+                            .with_max_age(Duration::from_millis(250)),
+                    )
+                    .context("create audio track")
+            })
+            .transpose()?;
         let mut publication = Self {
             _route: route,
             origin,
             catalog,
             video,
+            audio,
             results,
             control,
             catalog_index: 0,
@@ -212,8 +228,19 @@ impl Publication {
             video.width = Some(config.width);
             video.height = Some(config.height);
         }
+        let mut tracks = vec![video];
+        if self.audio.is_some() {
+            let mut audio =
+                moq_msf::Track::new(AUDIO, moq_msf::Packaging::Unknown(AUDIO_FORMAT.into()));
+            audio.is_live = true;
+            audio.role = Some(moq_msf::Role::Audio);
+            audio.codec = Some("opus".into());
+            audio.samplerate = Some(48_000);
+            audio.channel_config = Some("2".into());
+            tracks.push(audio);
+        }
         let catalog = moq_msf::Catalog::with_ext(
-            vec![video],
+            tracks,
             CatalogExtension {
                 timescale: 1_000_000,
                 control: self.control.clone(),

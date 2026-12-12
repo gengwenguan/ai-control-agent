@@ -207,6 +207,53 @@ class WebAudioTest(unittest.TestCase):
         self.assertEqual(1, self.page.evaluate("audioFixture.sockets.length"))
         self.assertEqual("true", self.page.locator("#audioToggle").get_attribute("aria-pressed"))
 
+    def test_moq_audio_mute_error_and_session_reconnect_never_open_wss(self):
+        from web_video_recovery import MOQ_FIXTURE
+        self.page.route("**/api/v1/moq/ticket", lambda route: route.fulfill(
+            json={"ticket": "fixture-ticket", "instanceId": "instance-a"}))
+        self.page.route("**/moq.js", lambda route: route.fulfill(content_type="application/javascript", body=MOQ_FIXTURE.replace(
+            "  fixture.sessions.push(session);",
+            """
+  session.subscribeAudio=(accept)=>{
+    let finish;
+    const stopped=new Promise(resolve=>finish=resolve);
+    const source={closed:false,close(){this.closed=true;clearInterval(timer);finish();}};
+    let timer;
+    audioFixture.moqSources.push(source);
+    return {close:()=>source.close(),read(){
+      timer=setInterval(()=>{
+        const header=new TextEncoder().encode(JSON.stringify({type:'audio',version:1,
+          instanceId:'instance-a',generation:'1',timestampUs:String(1000000000+Math.round(performance.now()*1000)),
+          codec:'opus',sampleRate:48000,channels:2}));
+        const bytes=new Uint8Array(4+header.length+1);
+        new DataView(bytes.buffer).setUint32(0,header.length);
+        bytes.set(header,4);bytes[bytes.length-1]=1;
+        void accept(bytes);
+      },20);
+      return stopped;
+    }};
+  };
+  fixture.sessions.push(session);
+""")))
+        self.open_video("""
+          window.moqFixture={attempts:0, sessions:[], messages:[], keys:0, delayMs:0};
+          audioFixture.moqSources=[];
+          localStorage.setItem('phone-control-screen-mode','moq');
+        """)
+        self.page.wait_for_function("()=>audioFixture.scheduled>8")
+        self.page.locator("#openPanel").click()
+        self.page.locator("#audioToggle").click()
+        self.page.wait_for_function("()=>audioFixture.moqSources[0]?.closed && audioFixture.active===0")
+        self.page.locator("#audioToggle").click()
+        self.page.wait_for_function("()=>audioFixture.moqSources.length===2 && audioFixture.active>0")
+        self.page.evaluate("audioFixture.moqSources[1].close()")
+        self.page.wait_for_function("()=>document.querySelector('#audioStatus').textContent.includes('MoQ 声音轨已停止')")
+        self.assertTrue(self.page.locator("#screenVideo").is_visible())
+        self.assertEqual(1, self.page.evaluate("moqFixture.sessions.length"))
+        self.page.evaluate("moqFixture.sessions[0].fail()")
+        self.page.wait_for_function("()=>moqFixture.sessions.length===2 && audioFixture.moqSources.length===3 && audioFixture.active>0")
+        self.assertEqual(0, self.page.evaluate("audioFixture.sockets.length"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

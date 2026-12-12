@@ -2,6 +2,7 @@ import { Clock, Errors, Origin, Path, StreamCode, Time } from "@moq/net";
 import { connect } from "./node_modules/@moq/net/connection/index.js";
 
 const VERSION = "moq-transport-22";
+const AUDIO_FORMAT = "ai-control.audio.v1";
 const text = new TextDecoder("utf-8", { fatal: true });
 const json = new TextEncoder();
 const empty = new Uint8Array();
@@ -103,6 +104,8 @@ export async function connectScreen(options) {
       route.broadcast.createDatagrams(control.dragMoveTrack, {priority: 32});
     const results = stream.broadcast.track(control.resultsTrack).subscribe(controlRange).ordered();
     const video = stream.broadcast.track("video").subscribe().ordered();
+    const hasAudio = catalog.tracks.some((track) =>
+      track.name === "audio" && track.packaging === AUDIO_FORMAT && track.codec === "opus");
     let seq = 1, actionSeq = 0, feedbackSeq = 0, moveSeq = 0;
     let stopped = false, feedbackTimer, consumed = -1n, sent = -1n;
     let failed;
@@ -157,6 +160,31 @@ export async function connectScreen(options) {
       close,
       closed,
       catalogs,
+      subscribeAudio: hasAudio ? (accept) => {
+        const audio = stream.broadcast.track("audio").subscribe();
+        return {
+          close: () => audio.close(),
+          async read() {
+            let last = -1n;
+            for (;;) {
+              const group = await audio.recvGroup();
+              if (!group) return;
+              let frame;
+              try {
+                if (group.start > last) frame = await group.readFrame();
+              } catch (error) {
+                // Opus packets are independent. A reset or expiry only drops this group.
+                if (!(error instanceof Errors.Stream)) throw error;
+              } finally {
+                group.close();
+              }
+              if (!frame) continue;
+              last = group.start;
+              await accept(frame.payload);
+            }
+          },
+        };
+      } : undefined,
       sendMove(body) {
         if (stopped || !moves || moves.priority.peek() === undefined) return false;
         // Only reliable actions fence movement on servers that advertise support.

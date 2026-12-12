@@ -15,13 +15,14 @@ fn main() -> Result<()> {
     let key = std::fs::read(args.next().context("PKCS#8 DER path")?)?;
     let tls = Arc::new(Identity::new("localhost".into(), vec![cert], key)?);
     let server = Bridge::start("[::1]:0".parse()?, tls, "fixture".into())?;
-    for id in ["fast", "slow"] {
-        ensure!(server.issue(format!("{id}-ticket"), id.into()));
-    }
+    ensure!(server.issue("fast-ticket".into(), "fast".into(), true));
+    ensure!(server.issue("slow-ticket".into(), "slow".into(), false));
     println!("{}", server.local_addr.port());
     let start = Instant::now();
     let mut next_frame = Instant::now();
     let mut viewers = HashSet::new();
+    let mut audio_viewers = HashSet::new();
+    let mut next_audio = start;
     let key_delay = Duration::from_millis(
         std::env::var("MOQ_FIXTURE_KEY_DELAY_MS")
             .ok()
@@ -31,7 +32,12 @@ fn main() -> Result<()> {
     );
     let mut key_at = None;
     loop {
-        if let Ok(event) = server.events.recv_deadline(next_frame) {
+        let next = if audio_viewers.is_empty() {
+            next_frame
+        } else {
+            next_frame.min(next_audio)
+        };
+        if let Ok(event) = server.events.recv_deadline(next) {
             match event {
                 Event::Opened { id } => {
                     server.result(&id, json!({"type":"ready"}).to_string().into());
@@ -62,16 +68,43 @@ fn main() -> Result<()> {
                 Event::Video { id, active: false } => {
                     viewers.remove(&id);
                 }
+                Event::Audio { id, active } => {
+                    if active {
+                        audio_viewers.insert(id.clone());
+                    } else {
+                        audio_viewers.remove(&id);
+                    }
+                    server.result(
+                        &id,
+                        json!({"type":"fixtureAudio", "active":active})
+                            .to_string()
+                            .into(),
+                    );
+                }
                 Event::Closed {
                     id, reason, detail, ..
                 } => {
                     eprintln!("fixture peer closed: {reason}: {detail}");
                     viewers.remove(&id);
+                    audio_viewers.remove(&id);
                 }
                 Event::KeyFrame => {
                     key_at.get_or_insert(Instant::now() + key_delay);
                 }
             }
+        }
+        if !audio_viewers.is_empty() && Instant::now() >= next_audio {
+            next_audio = Instant::now() + Duration::from_millis(20);
+            let timestamp = u64::try_from(start.elapsed().as_micros())?;
+            let header = json!({
+                "type":"audio","version":1,"instanceId":"fixture","generation":"1",
+                "timestampUs":timestamp.to_string(),"codec":"opus","sampleRate":48000,"channels":2,
+            })
+            .to_string();
+            let mut packet = (header.len() as u32).to_be_bytes().to_vec();
+            packet.extend_from_slice(header.as_bytes());
+            packet.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+            server.publish_audio(timestamp, packet.into());
         }
         if Instant::now() >= next_frame {
             next_frame = Instant::now() + Duration::from_millis(33);

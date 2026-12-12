@@ -126,14 +126,36 @@ pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_issue(
     handle: jlong,
     secret: JString,
     id: JString,
+    audio: jboolean,
 ) -> jboolean {
     let mut issue = || -> Result<bool> {
         let Some(server) = bridge(handle) else {
             return Ok(false);
         };
-        Ok(server.issue(string(&mut env, &secret)?, string(&mut env, &id)?))
+        Ok(server.issue(
+            string(&mut env, &secret)?,
+            string(&mut env, &id)?,
+            audio != 0,
+        ))
     };
     issue().unwrap_or(false) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_publishAudio(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    timestamp_us: jlong,
+    packet: JByteArray,
+) {
+    if let (Some(server), Ok(timestamp), Ok(bytes)) = (
+        bridge(handle),
+        u64::try_from(timestamp_us),
+        env.convert_byte_array(packet),
+    ) {
+        server.publish_audio(timestamp, bytes.into());
+    }
 }
 
 #[unsafe(no_mangle)]

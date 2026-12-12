@@ -51,6 +51,10 @@ pub enum Event {
         id: String,
         active: bool,
     },
+    Audio {
+        id: String,
+        active: bool,
+    },
     KeyFrame,
     Closed {
         id: String,
@@ -96,6 +100,7 @@ impl CloseReason {
 struct Ticket {
     id: String,
     expires: Instant,
+    audio: bool,
 }
 
 enum Reply {
@@ -112,6 +117,7 @@ struct Peer {
 struct Shared {
     events: flume::Sender<Event>,
     video: broadcast::Sender<AccessUnit>,
+    audio: broadcast::Sender<frame::Frame>,
     peers: Mutex<HashMap<String, Peer>>,
     tickets: Mutex<HashMap<String, Ticket>>,
     alive: AtomicBool,
@@ -131,9 +137,11 @@ impl Bridge {
     pub fn start(bind: SocketAddr, identity: Arc<Identity>, instance_id: String) -> Result<Self> {
         let (tx, events) = flume::bounded(EVENT_CAPACITY);
         let (video, _) = broadcast::channel(3);
+        let (audio, _) = broadcast::channel(3);
         let state = Arc::new(Shared {
             events: tx,
             video,
+            audio,
             peers: Mutex::default(),
             tickets: Mutex::default(),
             alive: AtomicBool::new(false),
@@ -181,7 +189,7 @@ impl Bridge {
         self.state.alive.load(Ordering::Acquire)
     }
 
-    pub fn issue(&self, secret: String, id: String) -> bool {
+    pub fn issue(&self, secret: String, id: String, audio: bool) -> bool {
         if !self.alive() {
             return false;
         }
@@ -196,6 +204,7 @@ impl Bridge {
             Ticket {
                 id,
                 expires: now + MAX_WAIT,
+                audio,
             },
         );
         true
@@ -206,6 +215,15 @@ impl Bridge {
             return false;
         }
         AccessUnit::parse(packet).is_ok_and(|unit| self.state.video.send(unit).is_ok())
+    }
+
+    pub fn publish_audio(&self, timestamp_us: u64, packet: Bytes) {
+        if !packet.is_empty()
+            && packet.len() <= MAX_MESSAGE
+            && let Ok(timestamp) = Timestamp::from_micros(timestamp_us)
+        {
+            let _ = self.state.audio.send(frame::Frame::new(timestamp, packet));
+        }
     }
 
     pub fn allow_video(&self, id: &str) -> bool {
@@ -276,7 +294,7 @@ async fn serve(
             .and_then(|token| std::str::from_utf8(&token.value).ok())
             .and_then(|token| state.tickets.lock().unwrap().remove(token))
             .filter(|ticket| ticket.expires > Instant::now());
-        let Some(Ticket { id, .. }) = ticket else {
+        let Some(Ticket { id, audio, .. }) = ticket else {
             #[cfg(target_os = "android")]
             crate::handshake_log::record(c"moq_ticket_rejected");
             request.reject(SessionError::Unauthorized);
@@ -288,7 +306,8 @@ async fn serve(
         let shared = state.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let (reason, detail, video) = match peer(request, &id, &instance, &shared).await {
+            let (reason, detail, video) = match peer(request, &id, &instance, &shared, audio).await
+            {
                 Ok((reason, detail, video)) => (reason, detail, Some(video)),
                 Err(error) => (CloseReason::SessionSetupFailed, format!("{error:#}"), None),
             };
@@ -311,6 +330,7 @@ async fn peer(
     id: &str,
     instance: &str,
     state: &Shared,
+    audio: bool,
 ) -> Result<(CloseReason, String, VideoProgress)> {
     let namespace = format!("ai-control/{instance}/screen");
     let commands_namespace = format!("ai-control/{instance}/control/{id}");
@@ -325,6 +345,7 @@ async fn peer(
             drag_move_track: Some(DRAG_MOVES.into()),
             drag_move_action_anchor: true,
         }),
+        audio,
     )?;
     let mut results = publication.results.take().context("no results track")?;
     let incoming = moq_tokio::origin::spawn();
@@ -367,6 +388,10 @@ async fn peer(
             let mut demand = publication.video.demand();
             let refresh_demand = demand.clone();
             let mut frames = state.video.subscribe();
+            let mut audio_demand = publication.audio.as_ref().map(track::Producer::demand);
+            let mut audio_frames = state.audio.subscribe();
+            let mut audio_active = false;
+            let mut audio_last = None;
             let mut requested = false;
             let mut allowed = false;
             let mut waiting_for_key = false;
@@ -474,6 +499,31 @@ async fn peer(
                             notify(Event::Video { id: id.into(), active: requested })?;
                         }
                     },
+                    wanted = async { audio_demand.as_mut().unwrap().wanted_changed().await }, if audio_demand.is_some() => {
+                        let wanted = match wanted {
+                            Ok(value) => value,
+                            Err(_) => {
+                                audio_demand = None;
+                                false
+                            }
+                        };
+                        if wanted != audio_active {
+                            if wanted { audio_frames = state.audio.subscribe(); }
+                            audio_active = wanted;
+                            state.events.send_async(Event::Audio { id: id.into(), active: wanted }).await?;
+                        }
+                    },
+                    packet = audio_frames.recv(), if audio_active => {
+                        if let Ok(packet) = packet {
+                            let pts = packet.timestamp.value();
+                            if audio_last.is_none_or(|last| pts > last) {
+                                audio_last = Some(pts);
+                                if let Some(track) = publication.audio.as_mut() {
+                                    let _ = track.write_frame(packet);
+                                }
+                            }
+                        }
+                    },
                     refresh = refresh_demand.refresh(), if allowed && !waiting_for_key => {
                         refresh?;
                         // Keep delivering the current GOP until its replacement IDR
@@ -526,6 +576,9 @@ async fn peer(
     let _ = results.finish();
     let _ = video.cut();
     let _ = publication.video.finish();
+    if let Some(audio) = publication.audio {
+        let _ = audio.finish();
+    }
     let _ = publication.catalog.finish();
     let _ = session.close().await;
     Ok((reason, detail, video.progress()))

@@ -84,9 +84,10 @@ class ControlHttpServer(
     private val instanceId = UUID.randomUUID().toString()
     private val connectionSocket = ThreadLocal<Socket>()
     internal val diagnostics = WebDiagnostics(java.io.File(appContext.filesDir, "web-diagnostics"))
-    internal val moq = MoqVideoController(instanceId, this, backend) {
-        videoStream?.invoke()?.takeIf { !profile.isTv && frameStore.status().projectionActive }
-    }
+    internal val moq = MoqVideoController(instanceId, this, backend,
+        stream = { videoStream?.invoke()?.takeIf { !profile.isTv && frameStore.status().projectionActive } },
+        audio = { if (audioUnavailableReason() == null) audioStream?.invoke() else null },
+    )
 
     internal fun executeConnection(socket: Socket, input: InputStream, temporary: TempFileManager) {
         connectionSocket.set(socket)

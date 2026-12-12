@@ -549,8 +549,18 @@ paths:
         budget against that timeline. End-to-end metrics use independent clock
         calibration. Failure falls back to WSS and then
         JPEG. Protocol/authentication errors skip reconnect. Five seconds of
-        stable display restores the retry allowance. Audio remains on its own
-        WSS. Normal page hiding or mode switching cancels recovery.
+        stable display restores the retry allowance. Normal page hiding or mode
+        switching cancels recovery.
+        When sound capture is available at admission, the Catalog advertises
+        an optional audio track in the screen namespace (role audio, codec
+        opus, packaging ai-control.audio.v1, 48000 Hz stereo). Each reliable
+        group carries one Opus packet using the WSS audio envelope below
+        without the sequence field. The group ID is the shared media timestamp
+        in microseconds. The live subscription skips missing, late and expired
+        groups; the track has a 250-ms read budget. There is no application audio
+        ACK in MoQ. Subscribe when sound is enabled and unsubscribe on mute.
+        A missing or failed audio track only affects sound. The viewer opens
+        WSS audio in WSS video mode, not as a fallback within MoQ mode.
         A final results object of type closed carries code and reason before
         draining the session: 64 means video-consumption timeout, 65 means a
         command sequence gap, and 17 means command wait timeout. Browser
@@ -578,7 +588,7 @@ paths:
   /api/v1/screen/audio:
     get:
       operationId: subscribePlaybackAudio
-      summary: Phone application playback audio over same-origin WSS.
+      summary: Phone application playback audio for WSS video mode.
       description: |
         Requires an Android 10+ phone, RECORD_AUDIO permission, an active
         MediaProjection session and an Opus encoder. Check status.audio.available

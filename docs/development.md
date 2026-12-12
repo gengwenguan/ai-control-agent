@@ -274,7 +274,10 @@ API 22 使用构造编码器时的采集 Looper。格式、输出和错误回调
 在独立线程读取 AudioPlaybackCapture 的 PCM16，编码为 48 kHz 双声道 Opus。
 音频独立于 VirtualDisplay 与 AVC；与视频共用已有录屏会话，不另建虚拟屏幕。
 `AudioStream` 每订阅保留 3 包，`AudioWebSocket` 复用序号发送窗口限制未确认数据。
-网页 `AudioDecoder` 解码后用 Web Audio 排程，累计 ACK 在播放排程或丢弃后发送。
+MoQ 模式在取票时确定是否声明 `audio` 轨；有订阅才接入共享 Opus 编码器。
+每个可靠组放一个 Opus 包，复用 WSS 包格式但省去序号，采用同一微秒媒体时钟。
+读取预算为 250 ms，丢过期或迟到组；不发音频 ACK。静音或音轨失败只取消音频订阅。
+网页 `AudioDecoder` 解码后用 Web Audio 排程，WSS 在播放排程或丢弃后发送累计 ACK。
 解码输出按顺序关联输入序号，避免浏览器微秒时间戳取整导致 ACK 丢失。
 音频错误关闭音频订阅，视频和控制保持各自生命周期。视频模式默认开启声音，
 浏览器允许播放后才订阅采集；自动播放受限时点击“开启声音”。

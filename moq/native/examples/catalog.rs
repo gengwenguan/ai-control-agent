@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
             continue;
         }
         tokio::spawn(async move {
-            let publication = Publication::new("ai-control/fixture/screen", None)?;
+            let publication = Publication::new("ai-control/fixture/screen", None, false)?;
             let session = request.with_publisher(&publication.origin).ok().await?;
             let _ = session.closed().await;
             Ok::<_, anyhow::Error>(())
