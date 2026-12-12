@@ -94,6 +94,16 @@
           </select>
         </div>
         <p class="hint" id="videoStatus" role="status">截图模式；视频需要 HTTPS、浏览器解码支持和手机录屏授权。</p>
+        <div id="moqMediaRow" hidden>
+          <div class="setting-row">
+            <label for="moqMediaTransport">MoQ 音视频传输</label>
+            <select id="moqMediaTransport" aria-describedby="moqMediaStatus">
+              <option value="stream" selected>可靠流</option>
+              <option value="datagram">Datagram（实验）</option>
+            </select>
+          </div>
+          <p class="hint" id="moqMediaStatus" role="status"></p>
+        </div>
         <div class="setting-row">
           <label for="audioToggle">网页播放声音</label>
           <button id="audioToggle" class="secondary-button" type="button" aria-pressed="false" aria-describedby="audioStatus" disabled>开启声音</button>

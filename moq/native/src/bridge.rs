@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::video::{AccessUnit, MAX_PACKET, Video, VideoProgress};
+use crate::video::{AccessUnit, DATAGRAM_LIMIT, MAX_PACKET, Video, VideoDatagrams, VideoProgress};
 use crate::{ControlCatalog, Identity, Publication, endpoint_matches, listen};
 
 pub const COMMANDS: &str = "commands";
@@ -344,6 +344,7 @@ async fn peer(
             video_feedback_track: VIDEO_FEEDBACK.into(),
             drag_move_track: Some(DRAG_MOVES.into()),
             drag_move_action_anchor: true,
+            media_switch: true,
         }),
         audio,
     )?;
@@ -380,6 +381,7 @@ async fn peer(
     // Dropping an unfinished video group first can race that close with a
     // generic protocol/track error and hide the actual timeout reason.
     let mut video = Video::default();
+    let mut datagram_video = VideoDatagrams::default();
     let mut result_index = 0;
 
     let (reason, detail) = {
@@ -389,11 +391,17 @@ async fn peer(
             let refresh_demand = demand.clone();
             let mut frames = state.video.subscribe();
             let mut audio_demand = publication.audio.as_ref().map(track::Producer::demand);
+            let mut video_stream_wanted = false;
+            let mut video_datagrams_wanted = false;
+            let mut audio_stream_wanted = false;
+            let mut audio_datagrams_wanted = false;
             let mut audio_frames: Option<broadcast::Receiver<frame::Frame>> = None;
             let mut audio_last = None;
             let mut requested = false;
             let mut allowed = false;
             let mut waiting_for_key = false;
+            let mut media = None;
+            let mut switch = None;
             let mut command_seq = 0;
             let mut action_seq = 0;
             let mut command_at = Instant::now();
@@ -405,8 +413,19 @@ async fn peer(
             tokio::pin!(open_feedback, open_moves);
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
+                let batch_at = datagram_video.deadline();
+                let stream_active = MediaTransport::Stream.active(
+                    media,
+                    video_stream_wanted,
+                    video_datagrams_wanted,
+                );
+                let datagram_active = MediaTransport::Datagram.active(
+                    media,
+                    video_stream_wanted,
+                    video_datagrams_wanted,
+                );
                 tokio::select! {
-                    track = &mut open_feedback, if opening_feedback => {
+                    track = &mut open_feedback, if opening_feedback && video_stream_wanted => {
                         opening_feedback = false;
                         feedback = track;
                     },
@@ -416,7 +435,7 @@ async fn peer(
                                 // Object 0's Group ID is the consumed PTS in microseconds.
                                 // Ignore malformed or future feedback; only valid progress
                                 // can release the window. Duplicate/old PTS are no-ops.
-                                if packet.payload.is_empty() {
+                                if stream_active && packet.payload.is_empty() {
                                     let _ = video.acknowledge(packet.timestamp.value());
                                 }
                             }
@@ -460,9 +479,21 @@ async fn peer(
                         command_seq = command.seq;
                         command_at = Instant::now();
                         match command.message {
-                            Command::VideoConsumed { timestamp_us } =>
-                                video.acknowledge(timestamp_us.parse().context(CloseReason::InvalidCommand)?)
-                                    .context(CloseReason::InvalidCommand)?,
+                            Command::VideoConsumed { timestamp_us } => {
+                                if stream_active {
+                                    video.acknowledge(timestamp_us.parse().context(CloseReason::InvalidCommand)?)
+                                        .context(CloseReason::InvalidCommand)?;
+                                }
+                            }
+                            Command::RequestVideoKey => {
+                                if allowed && datagram_active {
+                                    key_frame(state);
+                                }
+                            }
+                            Command::SetMediaTransport { transport, request_id } => {
+                                switch = Some((transport, request_id));
+                                if allowed { key_frame(state); }
+                            }
                             Command::Action { request_id, path, body } => {
                                 if body.get("requestId").and_then(|value| value.as_str()) != Some(&request_id)
                                     || body.get("instanceId").and_then(|value| value.as_str()) != Some(instance) {
@@ -490,66 +521,139 @@ async fn peer(
                         }
                     },
                     wanted = demand.wanted_changed() => {
-                        if wanted? != requested {
-                            requested = !requested;
-                            allowed = false;
+                        video_stream_wanted = wanted?;
+                        if !video_stream_wanted {
                             video.discard(&publication.video)?;
                             waiting_for_key = false;
-                            notify(Event::Video { id: id.into(), active: requested })?;
+                        } else if allowed {
+                            waiting_for_key = true;
+                            key_frame(state);
+                        }
+                    },
+                    priority = async { publication.video_datagrams.as_mut().unwrap().priority_changed().await }, if publication.video_datagrams.is_some() => {
+                        let wanted = priority.is_some();
+                        if wanted != video_datagrams_wanted {
+                            video_datagrams_wanted = wanted;
+                            datagram_video.clear();
+                            if wanted && allowed { key_frame(state); }
                         }
                     },
                     wanted = async { audio_demand.as_mut().unwrap().wanted_changed().await }, if audio_demand.is_some() => {
-                        let wanted = match wanted {
+                        audio_stream_wanted = match wanted {
                             Ok(value) => value,
                             Err(_) => {
                                 audio_demand = None;
                                 false
                             }
                         };
-                        if wanted != audio_frames.is_some() {
-                            audio_frames = wanted.then(|| state.audio.subscribe());
-                            state.events.send_async(Event::Audio { id: id.into(), active: wanted }).await?;
-                        }
+                    },
+                    priority = async { publication.audio_datagrams.as_mut().unwrap().priority_changed().await }, if publication.audio_datagrams.is_some() => {
+                        audio_datagrams_wanted = priority.is_some();
                     },
                     packet = async { audio_frames.as_mut().unwrap().recv().await }, if audio_frames.is_some() => {
                         if let Ok(packet) = packet {
                             let pts = packet.timestamp.value();
                             if audio_last.is_none_or(|last| pts > last) {
                                 audio_last = Some(pts);
-                                if let Some(track) = publication.audio.as_mut() {
+                                if MediaTransport::Datagram.active(media, audio_stream_wanted, audio_datagrams_wanted)
+                                    && packet.payload.len() <= DATAGRAM_LIMIT
+                                    && let Some(track) = publication.audio_datagrams.as_mut()
+                                {
+                                    let _ = track.write(datagram::Datagram::new(
+                                        Timestamp::unscaled(pts), packet.payload.clone()));
+                                }
+                                if MediaTransport::Stream.active(media, audio_stream_wanted, audio_datagrams_wanted)
+                                    && let Some(track) = publication.audio.as_mut() {
                                     let _ = track.write_frame(packet);
                                 }
                             }
                         }
                     },
-                    refresh = refresh_demand.refresh(), if allowed && !waiting_for_key => {
+                    refresh = refresh_demand.refresh(), if allowed && stream_active && !waiting_for_key => {
                         refresh?;
                         // Keep delivering the current GOP until its replacement IDR
                         // arrives; a refresh must not create its own media gap.
                         waiting_for_key = true;
                         key_frame(state);
                     },
-                    unit = frames.recv(), if allowed => match unit {
+                    _ = async { tokio::time::sleep_until(batch_at.unwrap()).await }, if allowed && batch_at.is_some() => {
+                        if !datagram_video.send_batch(publication.video_datagrams.as_mut().unwrap())? {
+                            key_frame(state);
+                        }
+                    },
+                    unit = frames.recv(), if allowed && batch_at.is_none() => match unit {
                         Ok(frame) => {
-                            let refreshing = waiting_for_key && !frame.key_frame();
-                            waiting_for_key = video.on_frame(&mut publication, frame)? || refreshing;
-                            if waiting_for_key { key_frame(state); }
+                            if frame.key_frame() && let Some((target, request_id)) = switch
+                                && target.active(Some(target), video_stream_wanted, video_datagrams_wanted) {
+                                if media != Some(target) {
+                                    video.discard(&publication.video)?;
+                                    video = Video::default();
+                                    datagram_video.clear();
+                                    waiting_for_key = false;
+                                }
+                                media = Some(target);
+                                switch = None;
+                                if let Some(request_id) = request_id {
+                                    let result = serde_json::to_vec(&serde_json::json!({
+                                        "type": "mediaTransport", "requestId": request_id,
+                                        "timestampUs": frame.timestamp_us().to_string(),
+                                    }))?;
+                                    results.write_frame(frame::Frame::new(Timestamp::unscaled(result_index), result))?;
+                                    result_index += 1;
+                                }
+                            }
+                            if MediaTransport::Datagram.active(media, video_stream_wanted, video_datagrams_wanted) &&
+                                !datagram_video.start(&mut publication, frame.clone())? {
+                                key_frame(state);
+                            }
+                            if MediaTransport::Stream.active(media, video_stream_wanted, video_datagrams_wanted) {
+                                let refreshing = waiting_for_key && !frame.key_frame();
+                                waiting_for_key = video.on_frame(&mut publication, frame)? || refreshing;
+                                if waiting_for_key { key_frame(state); }
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             video.discard(&publication.video)?;
+                            datagram_video.clear();
                             waiting_for_key = true;
                             key_frame(state);
                         }
                         Err(error) => return Err::<(), anyhow::Error>(error.into()),
                     },
                     _ = tick.tick() => {
-                        if video.stalled() {
+                        if allowed && let Some((target, _)) = switch
+                            && target.active(Some(target), video_stream_wanted, video_datagrams_wanted) {
+                            // A request made just after a preceding IDR can be
+                            // coalesced by the encoder's shared rate limit.
+                            key_frame(state);
+                        }
+                        if stream_active && video.stalled() {
                             return Err(anyhow::Error::new(CloseReason::VideoConsumptionTimeout).context(format!(
                                 "controlSeq={command_seq}, controlAgeMs={}",
                                 command_at.elapsed().as_millis(),
                             )));
                         }
                     }
+                }
+                let video_wanted = video_stream_wanted || video_datagrams_wanted;
+                if video_wanted != requested {
+                    requested = video_wanted;
+                    allowed = false;
+                    notify(Event::Video {
+                        id: id.into(),
+                        active: requested,
+                    })?;
+                }
+                let audio_wanted = audio_stream_wanted || audio_datagrams_wanted;
+                if audio_wanted != audio_frames.is_some() {
+                    audio_frames = audio_wanted.then(|| state.audio.subscribe());
+                    state
+                        .events
+                        .send_async(Event::Audio {
+                            id: id.into(),
+                            active: audio_wanted,
+                        })
+                        .await?;
                 }
             }
         };
@@ -696,6 +800,22 @@ struct Envelope {
     message: Command,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum MediaTransport {
+    Stream,
+    Datagram,
+}
+
+impl MediaTransport {
+    fn active(self, selected: Option<Self>, stream: bool, datagram: bool) -> bool {
+        match self {
+            Self::Stream => stream && selected != Some(Self::Datagram),
+            Self::Datagram => datagram && selected.map_or(!stream, |selected| selected == self),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "type",
@@ -710,6 +830,11 @@ enum Command {
     },
     VideoConsumed {
         timestamp_us: String,
+    },
+    RequestVideoKey,
+    SetMediaTransport {
+        transport: MediaTransport,
+        request_id: Option<u32>,
     },
     Clock {
         id: String,

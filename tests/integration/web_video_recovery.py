@@ -17,7 +17,8 @@ class Handler(web_multitouch.Handler):
             status = json.loads(body)
             status["video"] = {"available": True, "active": True, "subscribers": 1}
             status["moq"] = {"available": True, "protocolVersion": "moq-transport-22",
-                             "url": "/api/v1/moq", "namespace": f'ai-control/{status["instanceId"]}/screen'}
+                             "url": "/api/v1/moq", "mediaDatagrams": True,
+                             "namespace": f'ai-control/{status["instanceId"]}/screen'}
             body = json.dumps(status).encode()
         super().respond(body, mime, code, headers)
 
@@ -93,22 +94,23 @@ CanvasRenderingContext2D.prototype.drawImage=function(...args) {
 """
 
 MOQ_FIXTURE = """
-export async function connectScreen({signal}) {
+export async function connectScreen({signal, mediaTransport}) {
   const fixture=window.moqFixture;
   fixture.attempts++;
   if(fixture.hang) return new Promise(()=>{});
   if(fixture.connectDelayMs) await new Promise(resolve=>setTimeout(resolve,fixture.connectDelayMs));
   signal.throwIfAborted();
-  let ended,accept,results,key=true,stopped=false;
+  let ended,accept,results,selectMedia,key=true,stopped=false;
   const closed=new Promise(resolve=>ended=resolve);
   const session={
+    mediaTransport,
     closed, catalogs:()=>new Promise(()=>{}),
     readResults(fn) {
       results=fn;
       fn({type:'ready',version:1,instanceId:'instance-a',...(fixture.dragErrorsOnly && {dragErrorsOnly:true})});
       return new Promise(()=>{});
     },
-    readVideo(fn) {accept=fn;return new Promise(()=>{});},
+    readVideo(fn, lost) {accept=fn;this.losePicture=lost;return new Promise(()=>{});},
     send(message) {fixture.messages.push(message);},
     sendMove(body) {
       if (!fixture.moveTrack) return false;
@@ -120,13 +122,24 @@ export async function connectScreen({signal}) {
       fixture.keys++;key=true;
       if(fixture.resumeOnKey) setTimeout(()=>{if(!stopped) fixture.pause=false;},fixture.keyDelayMs||0);
     },
-    close() {if(stopped)return;stopped=true;clearInterval(timer);ended(new Error('closed'));},
+    close() {if(stopped)return;stopped=true;this.stopped=true;clearInterval(timer);ended(new Error('closed'));},
     fail(reason='测试传输中断',retryable=true) {ended(Object.assign(new Error(reason),{retryable}));},
   };
+  if(fixture.hotSwitch) session.switchMediaTransport=transport=>new Promise(resolve=>{
+    fixture.switches.push(transport);
+    selectMedia={transport,resolve};
+  });
   fixture.sessions.push(session);
   signal.addEventListener('abort',()=>session.close(),{once:true});
   const timer=setInterval(()=>{
     if(!accept||stopped||fixture.pause)return;
+    const target=selectMedia;
+    if(target && !fixture.holdSwitch) {
+      selectMedia=undefined;
+      session.mediaTransport=target.transport;
+      key=true;
+    }
+    const transport=session.mediaTransport;
     const timestamp=1000000000+Math.round(performance.now()*1000);
     const meta={type:'frame',version:1,instanceId:'instance-a',generation:'1',screenEpoch:'1',
       codec:'avc1.42001e',sourceWidth:100,sourceHeight:100,width:64,height:64,
@@ -136,7 +149,11 @@ export async function connectScreen({signal}) {
     new DataView(packet.buffer).setUint32(0,header.length);
     packet.set(header,4);packet[packet.length-1]=1;
     const first=key;key=false;
-    setTimeout(()=>{if(!stopped) void accept(packet,timestamp,first);},fixture.delayMs);
+    setTimeout(async()=>{
+      if(stopped)return;
+      await accept(packet,timestamp,first,transport);
+      if(target && !selectMedia) target.resolve(true);
+    },fixture.delayMs);
   },33);
   return session;
 }
@@ -184,12 +201,13 @@ class WebVideoRecoveryTest(unittest.TestCase):
           !document.querySelector('#screenVideo').hidden &&
           document.querySelector('#screenMode').value==='video'""", arg=count)
 
-    def start_moq(self, connect_delay_ms=0, hang=False, wait_picture=True, drag_errors_only=False, move_track=False):
+    def start_moq(self, connect_delay_ms=0, hang=False, wait_picture=True, drag_errors_only=False, move_track=False,
+                  hot_switch=False):
         self.page.evaluate("""options=>window.moqFixture={attempts:0,sessions:[],messages:[],keys:0,
           pause:false,delayMs:0,connectDelayMs:options.delay,hang:options.hang,
-          dragErrorsOnly:options.dragErrorsOnly,moveTrack:options.moveTrack}""",
+          dragErrorsOnly:options.dragErrorsOnly,moveTrack:options.moveTrack,hotSwitch:options.hotSwitch,switches:[]}""",
                            {"delay": connect_delay_ms, "hang": hang, "dragErrorsOnly": drag_errors_only,
-                            "moveTrack": move_track})
+                            "moveTrack": move_track, "hotSwitch": hot_switch})
         self.page.route("**/moq.js", lambda route: route.fulfill(body=MOQ_FIXTURE,
                                                               content_type="application/javascript"))
         self.page.route("**/api/v1/moq/ticket", lambda route: route.fulfill(
@@ -198,6 +216,78 @@ class WebVideoRecoveryTest(unittest.TestCase):
         if wait_picture:
             self.page.wait_for_function("""()=>moqFixture.sessions.length===1 &&
               !document.querySelector('#screenVideo').hidden && document.querySelector('#transportStatus').textContent.includes('MoQ')""")
+
+    def test_moq_media_switch_reconnects_without_stream_feedback_in_datagram_mode(self):
+        self.start_moq()
+        pick = self.page.locator("#moqMediaTransport")
+        self.assertEqual("stream", pick.input_value())
+        self.assertEqual("当前使用 MoQ 可靠流", self.page.locator("#moqMediaStatus").text_content())
+        web_restart.select_setting(self.page, "#moqMediaTransport", "datagram")
+        self.page.wait_for_function("""()=>moqFixture.sessions.length===2 && moqFixture.sessions[0].stopped &&
+          !document.querySelector('#screenVideo').hidden""")
+        self.assertEqual("当前使用 MoQ Datagram", self.page.locator("#moqMediaStatus").text_content())
+        self.assertEqual("datagram", self.page.evaluate("moqFixture.sessions[1].mediaTransport"))
+        self.page.evaluate("""()=>{moqFixture.messages.length=0; moqFixture.pause=true;
+          moqFixture.sessions[1].losePicture(true)}""")
+        self.assertTrue(self.page.locator("#screenVideo").is_visible())
+        self.assertEqual(1, self.page.evaluate("moqFixture.keys"))
+        self.page.evaluate("()=>{videoFixture.draws.length=0; moqFixture.pause=false;}")
+        self.page.wait_for_function("()=>videoFixture.draws.length>=3")
+        self.assertEqual([], self.page.evaluate("moqFixture.messages.filter(x=>x.type==='videoConsumed')"))
+        web_restart.select_setting(self.page, "#moqMediaTransport", "stream")
+        self.page.wait_for_function("""()=>moqFixture.sessions.length===3 && moqFixture.sessions[1].stopped &&
+          !document.querySelector('#screenVideo').hidden &&
+          moqFixture.messages.some(x=>x.type==='videoConsumed')""")
+        self.assertEqual("当前使用 MoQ 可靠流", self.page.locator("#moqMediaStatus").text_content())
+        self.assertEqual("stream", self.page.evaluate("localStorage.getItem('phone-control-moq-media-transport')"))
+
+    def test_moq_media_switch_keeps_picture_and_control_on_the_original_session(self):
+        self.start_moq(hot_switch=True)
+        self.page.evaluate("moqFixture.holdSwitch=true")
+        web_restart.select_setting(self.page, "#moqMediaTransport", "datagram")
+        self.assertEqual("正在切换，等待新画面…", self.page.locator("#moqMediaStatus").text_content())
+        self.assertTrue(self.page.locator("#screenVideo").is_visible())
+        self.page.evaluate("document.querySelector('[data-global-action=\"HOME\"]').click()")
+        self.page.wait_for_function("()=>moqFixture.messages.some(m=>m.type==='action')")
+        self.page.evaluate("moqFixture.holdSwitch=false")
+        self.page.wait_for_function("""()=>document.querySelector('#moqMediaStatus').textContent==='当前使用 MoQ Datagram'
+            && localStorage.getItem('phone-control-moq-media-transport')==='datagram'""")
+        web_restart.select_setting(self.page, "#moqMediaTransport", "stream")
+        self.page.wait_for_function("""()=>document.querySelector('#moqMediaStatus').textContent==='当前使用 MoQ 可靠流'
+            && localStorage.getItem('phone-control-moq-media-transport')==='stream'""")
+        self.assertEqual(["datagram", "stream"], self.page.evaluate("moqFixture.switches"))
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual(1, self.page.evaluate("moqFixture.messages.filter(m=>m.type==='action').length"))
+        self.assertTrue(self.page.locator("#screenVideo").is_visible())
+
+    def test_moq_datagram_fallback_can_select_reliable_stream_without_interrupting_wss(self):
+        self.page.evaluate("localStorage.setItem('phone-control-moq-media-transport','datagram')")
+        self.page.reload()
+        self.recover(1)
+        self.start_moq()
+        self.assertEqual("datagram", self.page.evaluate("moqFixture.sessions[0].mediaTransport"))
+        self.page.evaluate("moqFixture.sessions[0].fail('Datagram 不可用',false)")
+        self.recover(2)
+
+        self.page.locator("#openPanel").click()
+        pick = self.page.locator("#moqMediaTransport")
+        pick.wait_for(state="visible", timeout=3000)
+        self.assertEqual("datagram", pick.input_value())
+        self.page.evaluate("window.fallbackSocket=videoFixture.sockets.at(-1); videoFixture.draws.length=0")
+        pick.select_option("stream")
+        self.page.locator("#closePanel").click()
+        self.page.wait_for_function("()=>videoFixture.draws.length>=3")
+        self.assertTrue(self.page.evaluate("""()=>videoFixture.sockets.length===2 &&
+            videoFixture.sockets.at(-1)===fallbackSocket && fallbackSocket.readyState===WebSocket.OPEN"""))
+        self.assertEqual(1, self.page.evaluate("moqFixture.attempts"))
+        self.assertEqual("video", self.page.locator("#screenMode").input_value())
+        self.assertEqual("stream", self.page.evaluate("localStorage.getItem('phone-control-moq-media-transport')"))
+
+        web_restart.select_setting(self.page, "#screenMode", "moq")
+        self.page.wait_for_function("""()=>moqFixture.sessions.length===2 &&
+            !document.querySelector('#screenVideo').hidden &&
+            document.querySelector('#transportStatus').textContent.includes('MoQ 可靠流')""")
+        self.assertEqual("stream", self.page.evaluate("moqFixture.sessions[1].mediaTransport"))
 
     def touch_moq(self, kind, points):
         if not hasattr(self, "moq_touch_cdp"):

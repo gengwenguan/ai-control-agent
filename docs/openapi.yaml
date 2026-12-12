@@ -482,10 +482,34 @@ paths:
         yields to the next group without refreshing its replacement. A refresh
         requests IDR while the current GOP remains available; the next IDR
         closes it and opens the replacement group.
+        A capable server reports status.moq.mediaDatagrams and also advertises
+        `video-datagram` (ai-control.screen.fragments.v1) and, when audio is
+        available, `audio-datagram` (ai-control.audio.v1) in the same Catalog.
+        When Catalog control.mediaSwitch is true, subscribe to both video
+        tracks and to both audio tracks when playing audio. The sender selects
+        one media pair per session. The reliable setMediaTransport command
+        carries transport (stream or datagram) and an optional numeric requestId.
+        When the publisher starts the requested mode at a keyframe, it returns
+        a mediaTransport result with that requestId and the keyframe timestampUs
+        as a decimal string if a requestId is present. Drop late media from the
+        old path. Older clients can still subscribe to only one pair.
+        In Datagram mode each video
+        fragment is an Object Datagram, Object ID 0. Its Group ID is
+        `(frameId << 16) | fragmentIndex`. The 17-byte big-endian payload header
+        is frameId:u32 (starting at 1), fragmentIndex:u16 (starting at 0),
+        fragmentCount:u16, keyFrame:u8 (0 or 1), and timestampUs:u64. It is
+        followed by up to 983 bytes of the original AU; non-final fragments
+        carry exactly 983 bytes. The original AU including its frame header
+        is limited to 256 KiB. After an unrecoverable frame gap, discard deltas
+        until a complete IDR and optionally send the reliable `requestVideoKey`
+        command. Datagram video does not use videoConsumed or the stream
+        consumption window. Datagram audio uses one Opus packet per object
+        with the same envelope as `audio` and a Group ID equal to timestampUs.
         The Catalog's control extension names a session-specific commands
         namespace, controlSessionId and commands/results tracks. Commands
         carry instanceId, controlSessionId, seq (starting at one), and a
-        type: action (requestId/path/body), clock (id), ping, or videoConsumed
+        type: action (requestId/path/body), clock (id), ping, requestVideoKey
+        (Datagram video only), or videoConsumed
         (timestampUs, a decimal string for the last consumed or discarded AU).
         Commands and results each occupy one object per consecutive group.
         Subscribe to commands from absolute group 1 in ascending order;
@@ -535,7 +559,7 @@ paths:
         The video track keeps its 500-ms read budget. An unrecovered gap closes
         the control session and releases its drags. Await the application result
         when one is expected. Never replay an unconfirmed action across transports.
-        The bundled viewer coalesces cumulative videoConsumed feedback over 16 ms while
+        The bundled reliable-stream viewer coalesces cumulative videoConsumed feedback over 16 ms while
         sending actions immediately. At 350 ms or 16 pending frames the server
         finishes the GOP and pauses new media while already-sent data drains;
         returned credit resumes video from a fresh IDR. It still closes the
@@ -556,8 +580,10 @@ paths:
         opus, packaging ai-control.audio.v1, 48000 Hz stereo). Each reliable
         group carries one Opus packet using the WSS audio envelope below
         without the sequence field. The group ID is the shared media timestamp
-        in microseconds. The live subscription skips missing, late and expired
-        groups; the track has a 250-ms read budget. There is no application audio
+        in microseconds. The Web viewer subscribes at the live edge and allows
+        a 60-ms grace window for recent audio groups, reading older available
+        groups first and skipping expired or superseded audio. The track has
+        a 250-ms read budget. There is no application audio
         ACK in MoQ. Subscribe when sound is enabled and unsubscribe on mute.
         A missing or failed audio track only affects sound. The viewer opens
         WSS audio in WSS video mode, not as a fallback within MoQ mode.
@@ -1829,6 +1855,9 @@ components:
             protocolVersion:
               type: string
               enum: [moq-transport-22]
+            mediaDatagrams:
+              type: boolean
+              description: Optional phone capability for experimental MoQ audio and video Datagram tracks.
             subscribers:
               type: integer
               minimum: 0

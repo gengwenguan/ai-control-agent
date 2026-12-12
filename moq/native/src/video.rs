@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use bytes::Bytes;
-use moq_net::{Timestamp, frame, group, track};
+use bytes::{BufMut, Bytes, BytesMut};
+use moq_net::{Timestamp, datagram, frame, group, track};
 use serde::{Deserialize, Serialize};
 
 use crate::{Publication, VideoConfig};
@@ -14,6 +14,12 @@ const GROUP_LIFETIME: Duration = Duration::from_millis(1500);
 const PENDING_FRAMES: usize = 16;
 const PENDING_TIME: Duration = Duration::from_millis(350);
 const CONSUMPTION_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DATAGRAM_LIMIT: usize = 1000;
+const FRAGMENT_HEADER: usize = 17;
+const FRAGMENT_DATA: usize = DATAGRAM_LIMIT - FRAGMENT_HEADER;
+const FRAGMENTS_PER_BATCH: u16 = 12;
+const BATCH_INTERVAL: Duration = Duration::from_millis(2);
+const DATAGRAM_FRAME_AGE: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct AccessUnit {
@@ -41,6 +47,18 @@ impl AccessUnit {
         self.header.key_frame
     }
 
+    pub fn timestamp_us(&self) -> u64 {
+        self.timestamp_us
+    }
+
+    fn config(&self) -> VideoConfig {
+        VideoConfig {
+            codec: self.header.codec.clone(),
+            width: self.header.width,
+            height: self.header.height,
+        }
+    }
+
     pub fn parse(bytes: Bytes) -> Result<Self> {
         ensure!(
             bytes.len() <= MAX_PACKET && bytes.len() >= 5,
@@ -57,6 +75,91 @@ impl AccessUnit {
             header,
             timestamp_us,
         })
+    }
+}
+
+#[derive(Default)]
+pub struct VideoDatagrams {
+    frame_id: u32,
+    next: u16,
+    pending: Option<AccessUnit>,
+    next_batch: Option<tokio::time::Instant>,
+    epoch: Option<(String, String)>,
+}
+
+impl VideoDatagrams {
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.next_batch = None;
+        self.epoch = None;
+    }
+
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.next_batch
+    }
+
+    // A frame is assigned an ID before it can be expired; a fully missing frame
+    // in the middle of the track must be visible as a gap at the receiver.
+    pub fn start(&mut self, publication: &mut Publication, unit: AccessUnit) -> Result<bool> {
+        self.frame_id = self
+            .frame_id
+            .checked_add(1)
+            .context("video frame ID exhausted")?;
+        let header = &unit.header;
+        let same_epoch = self.epoch.as_ref().is_some_and(|(generation, epoch)| {
+            *generation == header.generation && *epoch == header.screen_epoch
+        });
+        if unit.captured.elapsed() >= DATAGRAM_FRAME_AGE || (!same_epoch && !unit.key_frame()) {
+            self.clear();
+            return Ok(false);
+        }
+        if unit.key_frame() {
+            self.epoch = Some((header.generation.clone(), header.screen_epoch.clone()));
+            publication.configure_video(unit.config())?;
+        }
+        self.pending = Some(unit);
+        self.next = 0;
+        self.next_batch = Some(tokio::time::Instant::now());
+        Ok(true)
+    }
+
+    // Limit the burst before the MoQ writer can run. Both SDKs retain at most
+    // 64 datagrams / 64 KiB per track, while one IDR can exceed that entire ring.
+    pub fn send_batch(&mut self, track: &mut datagram::Producer) -> Result<bool> {
+        let unit = self
+            .pending
+            .as_ref()
+            .context("no pending video datagrams")?;
+        if unit.captured.elapsed() >= DATAGRAM_FRAME_AGE {
+            self.clear();
+            return Ok(false);
+        }
+        let total = unit.bytes.len().div_ceil(FRAGMENT_DATA) as u16;
+        let end = total.min(self.next + FRAGMENTS_PER_BATCH);
+        for index in self.next..end {
+            let start = usize::from(index) * FRAGMENT_DATA;
+            let data = &unit.bytes[start..unit.bytes.len().min(start + FRAGMENT_DATA)];
+            let mut payload = BytesMut::with_capacity(FRAGMENT_HEADER + data.len());
+            payload.put_u32(self.frame_id);
+            payload.put_u16(index);
+            payload.put_u16(total);
+            payload.put_u8(u8::from(unit.key_frame()));
+            payload.put_u64(unit.timestamp_us);
+            payload.extend_from_slice(data);
+            let object_key = (u64::from(self.frame_id) << 16) | u64::from(index);
+            track.write(datagram::Datagram::new(
+                Timestamp::unscaled(object_key),
+                payload.freeze(),
+            ))?;
+        }
+        self.next = end;
+        if end == total {
+            self.pending = None;
+            self.next_batch = None;
+        } else {
+            self.next_batch = Some(tokio::time::Instant::now() + BATCH_INTERVAL);
+        }
+        Ok(true)
     }
 }
 

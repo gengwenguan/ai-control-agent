@@ -57,6 +57,7 @@ internal class MoqVideoController(
         .put("videoTrack", "video")
         .put("frameFormat", "ai-control.screen.v1")
         .put("protocolVersion", "moq-transport-22")
+        .put("mediaDatagrams", true)
         .put("subscribers", listener?.viewers ?: 0)
 
     fun issue(origin: String?, host: String?): JSONObject? {

@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use moq_net::{Timescale, Timestamp, cache, origin, track};
+use moq_net::{Timescale, Timestamp, cache, datagram, origin, track};
 use moq_tokio::{Transport, server, tls};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -22,7 +22,10 @@ pub const VERSION: &str = "moq-transport-22";
 pub const ENDPOINT: &str = "/api/v1/moq";
 pub const VIDEO: &str = "video";
 pub const FRAME_FORMAT: &str = "ai-control.screen.v1";
+pub const VIDEO_DATAGRAM: &str = "video-datagram";
+const VIDEO_DATAGRAM_FORMAT: &str = "ai-control.screen.fragments.v1";
 pub const AUDIO: &str = "audio";
+pub const AUDIO_DATAGRAM: &str = "audio-datagram";
 const AUDIO_FORMAT: &str = "ai-control.audio.v1";
 
 const VIDEO_MAX_AGE: Duration = Duration::from_millis(500);
@@ -123,6 +126,8 @@ pub struct ControlCatalog {
     pub drag_move_track: Option<String>,
     #[serde(default)]
     pub drag_move_action_anchor: bool,
+    #[serde(default)]
+    pub media_switch: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -138,7 +143,9 @@ pub struct Publication {
     pub origin: origin::Producer,
     pub catalog: track::Producer,
     pub video: track::Producer,
+    pub video_datagrams: Option<datagram::Producer>,
     pub audio: Option<track::Producer>,
+    pub audio_datagrams: Option<datagram::Producer>,
     pub results: Option<track::Producer>,
     control: Option<ControlCatalog>,
     catalog_index: u64,
@@ -203,12 +210,26 @@ impl Publication {
                     .context("create audio track")
             })
             .transpose()?;
+        let live_datagrams = |name| {
+            broadcast
+                .create_datagrams(name, datagram::Info::default())
+                .with_context(|| format!("create {name} track"))
+        };
+        let video_datagrams = control
+            .is_some()
+            .then(|| live_datagrams(VIDEO_DATAGRAM))
+            .transpose()?;
+        let audio_datagrams = (control.is_some() && audio.is_some())
+            .then(|| live_datagrams(AUDIO_DATAGRAM))
+            .transpose()?;
         let mut publication = Self {
             _route: route,
             origin,
             catalog,
             video,
+            video_datagrams,
             audio,
+            audio_datagrams,
             results,
             control,
             catalog_index: 0,
@@ -228,10 +249,21 @@ impl Publication {
             video.width = Some(config.width);
             video.height = Some(config.height);
         }
-        let mut tracks = vec![video];
-        if self.audio.is_some() {
+        let mut tracks = vec![video.clone()];
+        if self.video_datagrams.is_some() {
+            video.name = VIDEO_DATAGRAM.into();
+            video.packaging = moq_msf::Packaging::Unknown(VIDEO_DATAGRAM_FORMAT.into());
+            tracks.push(video);
+        }
+        for (name, present) in [
+            (AUDIO, self.audio.is_some()),
+            (AUDIO_DATAGRAM, self.audio_datagrams.is_some()),
+        ] {
+            if !present {
+                continue;
+            }
             let mut audio =
-                moq_msf::Track::new(AUDIO, moq_msf::Packaging::Unknown(AUDIO_FORMAT.into()));
+                moq_msf::Track::new(name, moq_msf::Packaging::Unknown(AUDIO_FORMAT.into()));
             audio.is_live = true;
             audio.role = Some(moq_msf::Role::Audio);
             audio.codec = Some("opus".into());

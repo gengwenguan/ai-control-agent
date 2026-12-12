@@ -34,14 +34,14 @@ window.WebSocket=class {
     setTimeout(()=>{
       if(this.readyState===3) return;
       this.readyState=1;this.onopen?.(new Event('open'));
-      this.timer=setInterval(()=>this.packet(),20);
+      if(!audioFixture.manual) this.timer=setInterval(()=>this.packet(),20);
     },10);
   }
-  packet() {
+  packet(timestampUs=1000000000+Math.round(performance.now()*1000)) {
     if(this.readyState!==1 || this.sequence-this.acknowledged>=3) return;
     const header=new TextEncoder().encode(JSON.stringify({type:'audio',version:1,
       sequence:String(++this.sequence),instanceId:'instance-a',generation:'1',
-      timestampUs:String(1000000000+Math.round(performance.now()*1000)),
+      timestampUs:String(timestampUs),
       codec:'opus',sampleRate:48000,channels:2}));
     const bytes=new Uint8Array(4+header.length+1);
     new DataView(bytes.buffer).setUint32(0,header.length);
@@ -144,6 +144,31 @@ class WebAudioTest(unittest.TestCase):
         self.assertLessEqual(self.page.evaluate("audioFixture.maxActive"), 16)
         self.assertLessEqual(self.page.evaluate("audioFixture.maxLead"), 250)
         self.assertTrue(self.page.locator("#screenVideo").is_visible())
+
+    def test_short_buffer_keeps_playout_continuous_when_a_packet_arrives_late(self):
+        self.open_video("audioFixture.manual=true;")
+        self.page.wait_for_function("() => audioFixture.sockets[0]?.readyState===1")
+        self.page.evaluate("audioFixture.sockets[0].packet()")
+        self.page.wait_for_function("() => audioFixture.decoders.length===1")
+        self.page.evaluate("""() => {
+          const socket=audioFixture.sockets[0];
+          const pts=1000000000+Math.round(performance.now()*1000)-60000;
+          const start=AudioBufferSourceNode.prototype.start;
+          audioFixture.timeline=[];
+          AudioBufferSourceNode.prototype.start=function(when,...args) {
+            audioFixture.timeline.push({when,end:when+this.buffer.duration});
+            if(audioFixture.timeline.length===1) setTimeout(()=>{
+              socket.packet(pts+20000);
+              socket.packet(pts+40000);
+            },42);
+            return start.call(this,when,...args);
+          };
+          socket.packet(pts);
+        }""")
+        self.page.wait_for_function("() => audioFixture.timeline.length===3")
+        first, second, third = self.page.evaluate("audioFixture.timeline")
+        self.assertAlmostEqual(first["end"], second["when"], delta=0.0001)
+        self.assertAlmostEqual(second["end"], third["when"], delta=0.0001)
 
     def test_mute_releases_decoder_and_socket_then_reopens(self):
         self.open_video()

@@ -14,6 +14,52 @@ fn unit(timestamp: u64, key: bool) -> Result<AccessUnit> {
 }
 
 #[tokio::test]
+async fn datagrams_reassemble_the_largest_access_unit_across_batches() -> Result<()> {
+    let mut publication = Publication::new("video-fixture", None, false)?;
+    let broadcast = moq_net::broadcast::Producer::new(moq_net::broadcast::Info::default());
+    let mut track = broadcast
+        .create_datagrams("fixture", datagram::Info::default())
+        .context("missing fixture track")?;
+    let mut reader = track.consume();
+    let mut writer = VideoDatagrams::default();
+    assert!(!writer.start(&mut publication, unit(1_000_000, false)?)?);
+    assert!(writer.deadline().is_none());
+
+    let key = unit(1_033_333, true)?;
+    let mut original = key.bytes.to_vec();
+    original.resize(MAX_PACKET, 0x8a);
+    assert!(writer.start(
+        &mut publication,
+        AccessUnit::parse(original.clone().into())?
+    )?);
+    let mut rebuilt = Vec::new();
+    let mut index = 0u16;
+    // 256 KiB split into chunks of at most 983 bytes yields 267 fragments.
+    while writer.deadline().is_some() {
+        assert!(writer.send_batch(&mut track)?);
+        for _ in 0..(267 - index).min(12) {
+            let packet = tokio::time::timeout(Duration::from_secs(1), reader.recv())
+                .await??
+                .context("missing fragment")?;
+            let mut header = [0u8; 17];
+            header[..4].copy_from_slice(&2u32.to_be_bytes());
+            header[4..6].copy_from_slice(&index.to_be_bytes());
+            header[6..8].copy_from_slice(&267u16.to_be_bytes());
+            header[8] = 1;
+            header[9..].copy_from_slice(&1_033_333u64.to_be_bytes());
+            assert_eq!(&packet.payload[..17], &header);
+            assert_eq!(packet.timestamp.value(), (2 << 16) | u64::from(index));
+            assert!(packet.payload.len() <= 1000);
+            rebuilt.extend_from_slice(&packet.payload[17..]);
+            index += 1;
+        }
+    }
+    assert_eq!(index, 267);
+    assert_eq!(rebuilt, original);
+    Ok(())
+}
+
+#[tokio::test]
 async fn delayed_consumer_drains_intact_gop_before_a_new_idr() -> Result<()> {
     let mut publication = Publication::new("video-fixture", None, false)?;
     let mut reader = publication

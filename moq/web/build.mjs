@@ -24,9 +24,9 @@ await build({
         // Keep the callback out of WebTransport's options and observe each actual dial,
         // including a hedged attempt. The original ready promise still drives negotiation.
         replace("serverCertificateHashes: _hashes, ...webtransport",
-          "serverCertificateHashes: _hashes, onHandshake, ...webtransport");
+          "serverCertificateHashes: _hashes, onHandshake, mediaDatagramReceiveBuffer, ...webtransport");
         replace("return { url: finalUrl, options: finalOptions };",
-          "return { url: finalUrl, options: finalOptions, onHandshake };");
+          "return { url: finalUrl, options: finalOptions, onHandshake, mediaDatagramReceiveBuffer };");
         replace("    const quic = new WebTransport(target.url, target.options);",
           `    const started = performance.now();
     const report = (phase, error) => {
@@ -43,6 +43,16 @@ await build({
     } catch (error) {
         report("webtransport_failed", error);
         throw error;
+    }
+    // Chromium can queue only one incoming datagram by default. A burst of
+    // video fragments will otherwise discard part of an IDR before MoQ reads it.
+    const datagrams = quic.datagrams;
+    if (datagrams && target.mediaDatagramReceiveBuffer) {
+        if ("incomingMaxBufferedDatagrams" in datagrams) {
+            datagrams.incomingMaxBufferedDatagrams = target.mediaDatagramReceiveBuffer;
+        } else if ("incomingHighWaterMark" in datagrams) {
+            datagrams.incomingHighWaterMark = target.mediaDatagramReceiveBuffer;
+        }
     }
     if (target.onHandshake) void quic.ready.then(
         () => report("webtransport_ready"), error => report("webtransport_failed", error));`);

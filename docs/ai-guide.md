@@ -81,6 +81,11 @@ GET /api/v1/status
 MediaProjection 兼容路径时再授权系统屏幕捕获。
 Web 首页满足条件时默认使用 WSS 视频，可手动切换“截图 / 视频（WSS） / 视频（MoQ）”，
 浏览器记住手动选择。只有启用 MoQ 的 APK 和支持 WebTransport 的浏览器才可选 MoQ。
+支持 `moq.mediaDatagrams` 的手机在视频设置提供「可靠流 / Datagram（实验）」；
+在 WSS 播放中修改只保存偏好，下次进入 MoQ 时生效。
+Catalog 声明 `control.mediaSwitch` 时，MoQ 切换复用原会话与订阅，并从新轨的完整关键帧接续。
+默认走可靠流；Datagram 档改用 `video-datagram` 和可选的 `audio-datagram`，
+丢失视频分片时保留上一帧，等待下一张完整 IDR。控制和截图接口保持原样。
 被控画面或观看端转为横屏时，带触摸能力的浏览器自动进入专注模式。
 被控画面横屏、网页仍为竖屏时，自动旋转 90° 并等比放大；观看端横屏后按正常方向显示。
 点击、滑动和多指拖动按展示方向反算为源画面坐标。短暂断帧保持最后画面比例和方向。
@@ -108,7 +113,8 @@ Android 10+ 手机支持原始 Opus 播放声音，复用录屏会话。WSS 视�
 还需用户授予 RECORD_AUDIO。网页视频模式默认开启声音；浏览器限制自动播放时，
 点击“开启声音”后才订阅采集；
 不采麦克风，不支持通话或禁止捕获的应用。静音/隐藏/退出/停止录屏取消订阅，
-音频错误不影响视频和动作。原始包格式与确认规则见 [OpenAPI](openapi.yaml)。
+音频错误不影响视频和动作。MoQ 音轨从直播位置订阅，对近期组保留 60 ms 的追赶窗口。
+原始包格式与确认规则见 [OpenAPI](openapi.yaml)。
 
 HTTP、不支持解码的浏览器与 TV 继续使用截图。视频使用 HTTPS 9443 上的同源 WSS 与 H.264，
 需要 MediaProjection 录屏授权和 WebCodecs 解码支持。短暂断连或无画面时最多自动恢复 3 次，
@@ -137,7 +143,7 @@ TCP 可达不代表 UDP 可达。MoQ 画面停顿先请求关键帧；临时断�
 `status.moq` 提供入口，MSF Catalog 声明实际轨道以及私有 H.264 封装 `ai-control.screen.v1`。
 同源 HTTPS 的 `/api/v1/moq/ticket` 发放十秒内一次性连接票据，不提供调用者鉴权。
 WSS、MoQ 动作与 HTTP 共用校验和 requestId 缓存；已发送但未确认的动作不可跨连接重放。
-MoQ 视频使用累计消费确认。Catalog 的 `control.videoFeedbackTrack` 指定浏览器在
+MoQ 可靠流视频使用累计消费确认。Catalog 的 `control.videoFeedbackTrack` 指定浏览器在
 `commandsNamespace` 内发布的 `video-feedback` 数据报轨道。网页在 16 毫秒窗口内
 合并反馈：对象 0 使用空载荷，Group ID 是最新消费时间戳（微秒）。无新反馈时，
 同一对象在 100 和 300 毫秒各补发一次，旧确认和重复确认不推进消费窗口。

@@ -12,6 +12,178 @@ import threading
 from playwright.sync_api import sync_playwright
 
 
+DATAGRAM_MEDIA_TEST = """async ({port, fingerprint}) => {
+    const NativeTransport = WebTransport;
+    let injection = "key", discarded = null, reordered = null, held;
+    let keyRequests = 0, dropVideo = false;
+    let receiveBuffer;
+    const watchBuffer = value => { receiveBuffer = value; };
+    const frames = [];
+    function fragment(bytes) {
+        let i = 0;
+        const read = () => {
+            const first = bytes[i++];
+            let mask = 0x80, n = 0;
+            while (first & mask) { n++; mask >>= 1; }
+            let x = BigInt(mask ? first & (mask - 1) : 0);
+            while (n--) x = (x << 8n) | BigInt(bytes[i++]);
+            return x;
+        };
+        const kind = Number(read());
+        read(); // track alias
+        const objectKey = read();
+        if (!(kind & 4)) read();
+        if (!(kind & 8)) i++;
+        if (kind & 1) { const length = read(); i += Number(length); }
+        if ((kind & 32) || bytes.byteLength - i < 17) return;
+        const head = new DataView(bytes.buffer, bytes.byteOffset + i, 17);
+        const id = head.getUint32(0), part = head.getUint16(4), total = head.getUint16(6);
+        if (objectKey !== (BigInt(id) << 16n | BigInt(part)) || part >= total) return;
+        return {id, part, total, key: head.getUint8(8) === 1, pts: Number(head.getBigUint64(9))};
+    }
+    // Inject faults at the actual downstream QUIC Datagram reader, before MoQ decoding.
+    window.WebTransport = class extends NativeTransport {
+        constructor(...args) {
+            super(...args);
+            const dg = this.datagrams;
+            const readable = dg.readable.pipeThrough(new TransformStream({
+                transform(bytes, out) {
+                    const info = fragment(bytes);
+                    if (info && dropVideo) return;
+                    if (info && discarded?.id === info.id && (discarded.all || info.part === 1)) return;
+                    if (info && ((injection === "key" && info.key && info.part === 1) ||
+                        (injection === "delta" && !info.key && info.part === 1) ||
+                        (injection === "all" && !info.key))) {
+                        discarded = { ...info, all: injection === "all" };
+                        injection = discarded.all ? "all-current" : null;
+                        return;
+                    }
+                    if (info && !info.key && frames.length && !reordered && injection === null) {
+                        if (!held && info.part === 0) { held = bytes; return; }
+                        if (held && info.part === 1) {
+                            out.enqueue(bytes);
+                            out.enqueue(held);
+                            held = undefined;
+                            reordered = info.pts;
+                            return;
+                        }
+                    }
+                    out.enqueue(bytes);
+                },
+            }));
+            Object.defineProperty(this, "datagrams", {value:new Proxy(dg, {
+                get(target, property) {
+                    if (property === "readable") return readable;
+                    const value = Reflect.get(target, property, target);
+                    return typeof value === "function" ? value.bind(target) : value;
+                },
+                set(target, property, value) {
+                    const changed = Reflect.set(target, property, value, target);
+                    if (property === "incomingMaxBufferedDatagrams" || property === "incomingHighWaterMark") {
+                        watchBuffer(Reflect.get(target, property, target));
+                    }
+                    return changed;
+                },
+            })});
+        }
+    };
+    const {connectScreen} = await import("/moq.js");
+    const results = [], audioPts = [];
+    let fatal, session;
+    const wait = async (test, label) => {
+        for (const end = performance.now()+5000; performance.now()<end;) {
+            if (fatal) throw fatal;
+            if (test()) return;
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw new Error(label + "; frames=" + frames.length + "; requests=" + keyRequests + "; dropped=" +
+            JSON.stringify(discarded));
+    };
+    const envelope = (packet) => {
+        const len = new DataView(packet.buffer, packet.byteOffset, packet.byteLength).getUint32(0);
+        return [JSON.parse(new TextDecoder().decode(packet.subarray(4,4+len))),packet.subarray(4+len)];
+    };
+    try {
+        session = await connectScreen({
+            url: `https://localhost:${port}/api/v1/moq`, namespace: "ai-control/fixture/screen",
+            instanceId: "fixture", ticket: "fast-ticket", mediaTransport: "datagram",
+            webtransport: {serverCertificateHashes: [{value: fingerprint}]},
+            signal: AbortSignal.timeout(18000),
+            diagnostic: (e) => { if (e.commandType === "requestVideoKey") keyRequests++; },
+        });
+        if (session.mediaTransport !== "datagram" || receiveBuffer !== 128)
+            throw new Error(`Datagram receive buffer not set before reading: ${receiveBuffer}`);
+        session.readResults((r) => results.push(r)).catch(e=>{fatal=e;});
+        session.readVideo((data, pts, key, transport) => {
+            const [meta, avc] = envelope(data);
+            if (meta.keyFrame !== key || Number(meta.timestampUs) !== pts ||
+                data.byteLength !== (key ? 81920 : 2700) ||
+                avc[4] !== (key ? 0x65 : 0x41) ||
+                !avc.subarray(5).every(byte=>byte===0x55)) throw new Error("damaged assembled AU");
+            if (frames.length && pts <= frames.at(-1).pts) throw new Error("video timestamp moved backwards");
+            frames.push({pts,key,transport,bytes:data.byteLength});
+            if (transport === "stream") session.send({type:"videoConsumed", timestampUs:String(pts)});
+        }, (request) => { if (request) session.requestKey(); }).catch(e=>{fatal=e;});
+        const audio = session.subscribeAudio((data) => {
+            const [meta, opus] = envelope(data);
+            if (meta.codec !== "opus" || opus.join(",") !== "248,255,254") throw new Error("Opus payload");
+            audioPts.push(Number(meta.timestampUs));
+        });
+        const reading = audio.read();
+        await wait(()=>audioPts.length>=6 && frames.length>=5 && frames.some(f=>f.pts===reordered),
+            "initial IDR recovery or reordered delta failed");
+        if (!discarded?.key || frames.some(f=>f.pts===discarded.pts) || !frames[0].key || !keyRequests ||
+            audioPts.some((p,i)=>i && p<=audioPts[i-1])) throw new Error("initial recovery invalid");
+        for (const fault of ["delta","all"]) {
+            const num = keyRequests;
+            discarded = null;
+            injection = fault;
+            await wait(()=>discarded && keyRequests>num && frames.some(f=>f.key&&f.pts>discarded.pts),
+                "missing fragment or whole frame did not trigger IDR");
+            const after = frames.find(f=>f.pts>=discarded.pts);
+            if (!after?.key || after.pts===discarded.pts) throw new Error("delta decoded across a gap");
+        }
+        session.send({type:"action",requestId:"during-datagram",path:"/api/v1/actions/global",
+            body:{requestId:"during-datagram",instanceId:"fixture",action:"home"}});
+        await wait(()=>results.some(r=>r.requestId==="during-datagram"),"control action did not complete");
+        async function switchTo(transport) {
+            const audioBefore = audioPts.length;
+            const switched = session.switchMediaTransport(transport);
+            const requestId = `switch-${transport}-${frames.length}`;
+            session.send({type:"action",requestId,path:"/api/v1/actions/global",
+                body:{requestId,instanceId:"fixture",action:"home"}});
+            if (!await switched || session.mediaTransport !== transport) throw new Error(`failed to switch to ${transport}`);
+            await wait(()=>frames.slice(-3).every(f=>f.transport===transport) && audioPts.length>audioBefore+3 &&
+                results.some(r=>r.requestId===requestId), "media or control stopped during switching");
+        }
+        await switchTo("stream");
+        dropVideo = true;
+        const beforeFailedSwitch = frames.length;
+        if (await session.switchMediaTransport("datagram") || session.mediaTransport !== "stream")
+            throw new Error("committed a route whose keyframe was lost");
+        dropVideo = false;
+        const beforeRestore = frames.length;
+        await wait(()=>frames.length>beforeRestore+3, "old route did not resume on the original session");
+        if (frames.slice(beforeFailedSwitch).some(f=>f.transport!=="stream"))
+            throw new Error("received video from the failed route");
+        await switchTo("datagram");
+        await switchTo("stream");
+        const runs = frames.filter((f,i)=>i===0||frames[i-1].transport!==f.transport);
+        if (runs.map(f=>f.transport).join(",")!=="datagram,stream,datagram,stream" || runs.some(f=>!f.key) ||
+            audioPts.some((p,i)=>i && p<=audioPts[i-1])) throw new Error("invalid media handoff");
+        audio.close();
+        await reading;
+        await wait(()=>results.some(r=>r.type==="fixtureAudio"&&!r.active),"mute did not release capture");
+        return {audioPackets:audioPts.length,videoFrames:frames.length,largestAU:frames[0].bytes,
+            reordered:true,missedIdr:true,missedDelta:true,missingWholeFrame:true,refreshRequests:keyRequests,
+            switches:runs.length-1,restoredAfterLostKey:true};
+    } finally {
+        session?.close();
+        window.WebTransport = NativeTransport;
+    }
+}"""
+
+
 BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
     const NativeTransport = WebTransport;
     let refusedCreates = 0, failCreates = 0, admittedCreates = 0;
@@ -488,9 +660,10 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
 
 def main():
     delayed_key = "--delayed-key" in sys.argv
+    datagram_media = "--datagram-media" in sys.argv
     full_bridge = "--bridge" in sys.argv or delayed_key
     fixture, bundle = map(lambda name: Path(name).resolve(),
-                          (arg for arg in sys.argv[1:] if arg not in ("--bridge", "--delayed-key")))
+                          (arg for arg in sys.argv[1:] if arg not in ("--bridge", "--delayed-key", "--datagram-media")))
     with tempfile.TemporaryDirectory(prefix="moq-catalog-") as tmp:
         folder = Path(tmp)
         subprocess.run(
@@ -525,7 +698,8 @@ def main():
             with subprocess.Popen(
                 [fixture, folder / "cert.der", folder / "key.der"],
                 stdout=subprocess.PIPE, text=True,
-                env={**os.environ, "RUST_BACKTRACE": "1", "MOQ_FIXTURE_KEY_DELAY_MS": "500" if delayed_key else "0"},
+                env={**os.environ, "RUST_BACKTRACE": "1", "MOQ_FIXTURE_KEY_DELAY_MS": "500" if delayed_key else "0",
+                     **({"MOQ_FIXTURE_FRAGMENT_VIDEO": "1"} if datagram_media else {})},
             ) as server:
                 try:
                     with selectors.DefaultSelector() as selector:
@@ -536,8 +710,20 @@ def main():
                     with sync_playwright() as playwright:
                         browser = playwright.chromium.launch()
                         page = browser.new_page()
-                        page.on("console", lambda message: print(f"browser {message.type}: {message.text}"))
+                        opened = []
+
+                        def log_console(message):
+                            print(f"browser {message.type}: {message.text}")
+                            if message.text.startswith("subscribe start:") and " track=" in message.text:
+                                opened.append(message.text.rsplit(" track=", 1)[1])
+
+                        page.on("console", log_console)
                         page.goto(f"http://localhost:{page_server.server_port}")
+                        if datagram_media:
+                            print(page.evaluate(DATAGRAM_MEDIA_TEST, {"port": port, "fingerprint": fingerprint}))
+                            tracks = ["catalog", "results", "video", "video-datagram", "audio", "audio-datagram"]
+                            assert sorted(opened) == sorted(tracks), opened
+                            return
                         if full_bridge:
                             print(page.evaluate(BRIDGE_TEST, {"port": port, "fingerprint": fingerprint,
                                                              "delayedKey": delayed_key}))

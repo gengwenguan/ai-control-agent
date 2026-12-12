@@ -102,6 +102,7 @@ cargo +1.95.0 build --locked --manifest-path moq/native/Cargo.toml --examples
 python3 tests/integration/moq_catalog.py moq/native/target/debug/examples/catalog "$TMPDIR/moq.js"
 python3 tests/integration/moq_catalog.py --bridge moq/native/target/debug/examples/bridge "$TMPDIR/moq.js"
 python3 tests/integration/moq_catalog.py --bridge --delayed-key moq/native/target/debug/examples/bridge "$TMPDIR/moq.js"
+python3 tests/integration/moq_catalog.py --datagram-media moq/native/target/debug/examples/bridge "$TMPDIR/moq.js"
 (cd moq/web && node --test send-stream.test.mjs)
 python3 tests/integration/web_video_recovery.py
 python3 tests/integration/web_diagnostics.py
@@ -276,7 +277,26 @@ API 22 使用构造编码器时的采集 Looper。格式、输出和错误回调
 `AudioStream` 每订阅保留 3 包，`AudioWebSocket` 复用序号发送窗口限制未确认数据。
 MoQ 模式在取票时确定是否声明 `audio` 轨；有订阅才接入共享 Opus 编码器。
 每个可靠组放一个 Opus 包，复用 WSS 包格式但省去序号，采用同一微秒媒体时钟。
-读取预算为 250 ms，丢过期或迟到组；不发音频 ACK。静音或音轨失败只取消音频订阅。
+轨道的读取预算为 250 ms。网页从直播位置订阅，给近期组留 60 ms 追赶窗口，
+优先读取已经到达的较早组，仍丢弃过期组和落后于已播放位置的组。不发音频 ACK；
+静音或音轨失败只取消音频订阅。
+网页可在 MoQ 设置选择音视频 Datagram 实验档，默认仍为可靠流。
+两档都复用原采集、H.264 / Opus 编码和音频排程。Catalog 的 `control.mediaSwitch`
+为真时，网页在同一会话中各订阅一次两种视频轨；开启声音时同样订阅两种音频轨。
+切换用可靠命令 `setMediaTransport`，手机在关键帧处换路，每个观看会话只发送一档媒体。
+`mediaTransport` 回执携带新路起点的时间戳，网页收到新路完整关键帧才接续播放，
+等待超时则在原会话恢复旧路。控制轨和媒体订阅在切换时都不重建。
+旧端继续按订阅选择媒体；WSS 播放中只保存偏好，下次进入 MoQ 时生效。
+`video-datagram` 将包括 IDR 在内的 AU 按 983 字节切片，加 17 字节头，
+每片一个 MoQ 对象，Group ID 由帧号与片号组成。发送端分批写入，避免大 IDR
+一次占满 SDK 的单轨 64 包 / 64 KiB 缓冲。Datagram 档在 WebTransport 建连时
+把接收队列设为 128 包，避免 Chromium 默认只缓存 1 包而在传输层丢掉分片；
+支持切换时从可靠流入场也预先设置队列。浏览器最多保留 6 个帧号，组帧和等待缺口的 100 ms
+窗口从收到能表明缺口的首个分片起算，迟到分片不会延长窗口。缺帧时若已有完整且未过期的
+新 IDR，立即跳到该帧；否则到期后保留最后画面，通过可靠 `requestVideoKey` 命令限频请求新 IDR。
+没有媒体补发、FEC 或视频消费回执。
+`audio-datagram` 一个对象承载一个现有 Opus 包，丢弃超长、重复或迟到包。
+回环验证覆盖大于单轨缓冲的 80 KiB IDR、乱序、缺 IDR / 普通帧分片、整帧丢失及静音。
 网页 `AudioDecoder` 解码后用 Web Audio 排程，WSS 在播放排程或丢弃后发送累计 ACK。
 解码输出按顺序关联输入序号，避免浏览器微秒时间戳取整导致 ACK 丢失。
 音频错误关闭音频订阅，视频和控制保持各自生命周期。视频模式默认开启声音，

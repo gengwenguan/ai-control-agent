@@ -31,6 +31,7 @@ fn main() -> Result<()> {
             .unwrap_or(0),
     );
     let mut key_at = None;
+    let fragment_fixture = std::env::var_os("MOQ_FIXTURE_FRAGMENT_VIDEO").is_some();
     loop {
         let next = if audio_viewers.is_empty() {
             next_frame
@@ -123,6 +124,9 @@ fn main() -> Result<()> {
                 let mut packet = (header.len() as u32).to_be_bytes().to_vec();
                 packet.extend_from_slice(header.as_bytes());
                 packet.extend_from_slice(&[0, 0, 0, 1, if key_frame { 0x65 } else { 0x41 }]);
+                if fragment_fixture {
+                    packet.resize(if key_frame { 80 * 1024 } else { 2700 }, 0x55);
+                }
                 server.publish(packet.into());
             }
         }

@@ -1,5 +1,6 @@
 import { Clock, Errors, Origin, Path, StreamCode, Time } from "@moq/net";
 import { connect } from "./node_modules/@moq/net/connection/index.js";
+import { readVideoDatagrams } from "./video-datagrams.mjs";
 
 const VERSION = "moq-transport-22";
 const AUDIO_FORMAT = "ai-control.audio.v1";
@@ -7,6 +8,8 @@ const text = new TextDecoder("utf-8", { fatal: true });
 const json = new TextEncoder();
 const empty = new Uint8Array();
 const MAX_MOVE_DATAGRAM = 1000;
+const MEDIA_DATAGRAM_RECEIVE_BUFFER = 128;
+const MEDIA_SWITCH_MS = 1800;
 const controlRange = {ranges: [{start: 0n, order: "ascending", priority: 32}]};
 
 function closeError(reason) {
@@ -30,7 +33,7 @@ function protocolError(message, detail) {
 }
 
 // The caller owns reconnect policy. Each new dial starts with a fresh control session.
-export async function open({ url, namespace, ticket, signal, webtransport, diagnostic }) {
+export async function open({ url, namespace, ticket, signal, webtransport, diagnostic, mediaTransport, allowMediaSwitch }) {
   const publisher = new Origin.Producer();
   const subscriber = new Origin.Producer();
   let session, broadcast;
@@ -48,7 +51,9 @@ export async function open({ url, namespace, ticket, signal, webtransport, diagn
       url: new URL(url),
       versions: [VERSION],
       websocket: { enabled: false },
-      webtransport: diagnostic ? {...webtransport, onHandshake: diagnostic} : webtransport,
+      webtransport: {...webtransport, onHandshake: diagnostic,
+        mediaDatagramReceiveBuffer: mediaTransport === "datagram" || allowMediaSwitch
+          ? MEDIA_DATAGRAM_RECEIVE_BUFFER : undefined},
       publish: publisher.consume(),
       consume: subscriber,
       tokens: ticket ? [ticket] : [],
@@ -80,9 +85,15 @@ export async function open({ url, namespace, ticket, signal, webtransport, diagn
 }
 
 export async function connectScreen(options) {
-  const stream = await open(options);
+  const stream = await open({...options, allowMediaSwitch: options.allowMediaSwitch !== false});
   try {
     const catalog = await stream.readCatalog();
+    const datagrams = options.mediaTransport === "datagram";
+    const hasTrack = (name, format, codec) => catalog.tracks.some((track) =>
+      track.name === name && track.packaging === format && (!codec || track.codec === codec));
+    if (datagrams && !hasTrack("video-datagram", "ai-control.screen.fragments.v1")) {
+      throw protocolError("设备不支持 MoQ 音视频 Datagram");
+    }
     const {instanceId} = options;
     const control = catalog.control;
     if (!control || typeof control.controlSessionId !== "string" ||
@@ -97,23 +108,28 @@ export async function connectScreen(options) {
       priority: 32, maxAge: Clock.Duration.millis(3000),
     });
     if (!commands) throw new Error("MoQ 无法发布命令轨道");
-    const feedback = control.videoFeedbackTrack &&
+    const hotSwitch = control.mediaSwitch === true && options.allowMediaSwitch !== false &&
+      hasTrack("video-datagram", "ai-control.screen.fragments.v1");
+    const useFeedback = (!datagrams || hotSwitch) && control.videoFeedbackTrack;
+    const feedback = useFeedback &&
       route.broadcast.createDatagrams(control.videoFeedbackTrack, {priority: 32});
-    if (control.videoFeedbackTrack && !feedback) throw new Error("MoQ 无法发布视频确认轨道");
+    if (useFeedback && !feedback) throw new Error("MoQ 无法发布视频确认轨道");
     const moves = control.dragMoveTrack === "drag-moves" &&
       route.broadcast.createDatagrams(control.dragMoveTrack, {priority: 32});
     const results = stream.broadcast.track(control.resultsTrack).subscribe(controlRange).ordered();
-    const video = stream.broadcast.track("video").subscribe().ordered();
-    const hasAudio = catalog.tracks.some((track) =>
-      track.name === "audio" && track.packaging === AUDIO_FORMAT && track.codec === "opus");
+    let media = datagrams ? "datagram" : "stream";
+    let switching, switchId = 0, latestVideoPts = -1;
+    let videoStream, videoDatagrams;
     let seq = 1, actionSeq = 0, feedbackSeq = 0, moveSeq = 0;
     let stopped = false, feedbackTimer, consumed = -1n, sent = -1n;
+    let lastKeyRequest = -Infinity;
     let failed;
     const localFailure = new Promise((resolve) => { failed = resolve; });
     const close = () => {
       options.signal?.removeEventListener("abort", close);
       stopped = true;
       clearTimeout(feedbackTimer);
+      switching?.finish(false);
       stream.close();
     };
     options.signal?.addEventListener("abort", close, {once: true});
@@ -131,9 +147,49 @@ export async function connectScreen(options) {
         ...(message.type === "videoConsumed" ? {feedbackSeq: seq, feedbackTimestampUs: String(message.timestampUs)} : {})});
       seq++;
     };
+    // Legacy peers never see this command; they still infer the mode from the subscription.
+    if (hotSwitch) write({type: "setMediaTransport", transport: media});
+    if (!datagrams || hotSwitch) videoStream = stream.broadcast.track("video").subscribe().ordered();
+    if (datagrams || hotSwitch) videoDatagrams = stream.broadcast.datagrams("video-datagram");
+
+    function switchMediaTransport(transport) {
+      if (stopped || switching || transport === media || !["stream", "datagram"].includes(transport)) {
+        return Promise.resolve(false);
+      }
+      const requestId = ++switchId;
+      const boundary = Promise.withResolvers();
+      const result = Promise.withResolvers();
+      const finish = (ok) => {
+        clearTimeout(timer);
+        switching = undefined;
+        boundary.resolve(undefined);
+        result.resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        finish(false);
+        // The peer may already be sending the target. Restore the old route at
+        // another IDR on the same connection if the target never became usable.
+        try { write({type: "setMediaTransport", transport: media}); }
+        catch (error) { failed(closeError(error)); close(); }
+      }, MEDIA_SWITCH_MS);
+      switching = {transport, requestId, boundary, finish};
+      try { write({type: "setMediaTransport", transport, requestId}); }
+      catch (error) { finish(false); throw error; }
+      return result.promise;
+    }
+
+    function requestKey(transport = media) {
+      if (transport === "stream") {
+        void videoStream.refresh().catch(() => {});
+      } else if (!stopped && performance.now() - lastKeyRequest >= 150) {
+        lastKeyRequest = performance.now();
+        try { write({type: "requestVideoKey"}); }
+        catch (error) { failed(closeError(error)); close(); }
+      }
+    }
     const publishFeedback = (retry = 0) => {
       feedbackTimer = undefined;
-      if (stopped) return;
+      if (stopped || media !== "stream") return;
       try {
         const timestampUs = String(consumed);
         if (feedback) {
@@ -156,35 +212,58 @@ export async function connectScreen(options) {
     // Run the Catalog reader throughout the session. Decoder state changes only
     // once the corresponding access unit reaches the shared playback path.
     const catalogs = async () => { for (;;) await stream.readCatalog(); };
+    const streamAudio = (!datagrams || hotSwitch) && hasTrack("audio", AUDIO_FORMAT, "opus");
+    const datagramAudio = (datagrams || hotSwitch) && hasTrack("audio-datagram", AUDIO_FORMAT, "opus");
+    function subscribeAudio(accept) {
+      const reliable = streamAudio && stream.broadcast.track("audio").subscribe({ranges: [{
+          start: {live: {min: Clock.Duration.ZERO, max: Clock.Duration.millis(60)}},
+          order: "ascending",
+      }]});
+      const unreliable = datagramAudio && stream.broadcast.datagrams("audio-datagram");
+      const stop = () => {
+        if (reliable) reliable.close();
+        if (unreliable) unreliable.close();
+      };
+      let last = -1n;
+      async function play(transport, pts, payload) {
+        if (transport !== media || pts <= last) return;
+        last = pts;
+        await accept(payload);
+      }
+      async function readReliable() {
+        for (;;) {
+          const group = await reliable.recvGroup();
+          if (!group) return;
+          let frame;
+          try {
+            if (media === "stream" && group.start > last) frame = await group.readFrame();
+          } catch (error) {
+            if (!(error instanceof Errors.Stream)) throw error;
+          } finally {
+            group.close();
+          }
+          if (frame) await play("stream", group.start, frame.payload);
+        }
+      }
+      async function readUnreliable() {
+        for (;;) {
+          const packet = await unreliable.recv();
+          if (!packet) return;
+          await play("datagram", BigInt(packet.timestamp.value), packet.payload);
+        }
+      }
+      return {close: stop, read: () => Promise.race([
+        ...(reliable ? [readReliable()] : []), ...(unreliable ? [readUnreliable()] : []),
+      ]).finally(stop)};
+    }
+
     return {
       close,
       closed,
       catalogs,
-      subscribeAudio: hasAudio ? (accept) => {
-        const audio = stream.broadcast.track("audio").subscribe();
-        return {
-          close: () => audio.close(),
-          async read() {
-            let last = -1n;
-            for (;;) {
-              const group = await audio.recvGroup();
-              if (!group) return;
-              let frame;
-              try {
-                if (group.start > last) frame = await group.readFrame();
-              } catch (error) {
-                // Opus packets are independent. A reset or expiry only drops this group.
-                if (!(error instanceof Errors.Stream)) throw error;
-              } finally {
-                group.close();
-              }
-              if (!frame) continue;
-              last = group.start;
-              await accept(frame.payload);
-            }
-          },
-        };
-      } : undefined,
+      get mediaTransport() { return media; },
+      switchMediaTransport: hotSwitch ? switchMediaTransport : undefined,
+      subscribeAudio: streamAudio || datagramAudio ? subscribeAudio : undefined,
       sendMove(body) {
         if (stopped || !moves || moves.priority.peek() === undefined) return false;
         // Only reliable actions fence movement on servers that advertise support.
@@ -197,6 +276,7 @@ export async function connectScreen(options) {
       send(message) {
         if (stopped) throw new Error("MoQ 控制连接已关闭");
         if (message.type !== "videoConsumed") return write(message);
+        if (media !== "stream") return;
         const timestamp = BigInt(message.timestampUs);
         if (timestamp <= consumed) return;
         const queued = consumed > sent;
@@ -227,50 +307,97 @@ export async function connectScreen(options) {
               failed(closeError(message));
               return;
             }
-            accept(message);
+            if (message.type === "mediaTransport") {
+              const pts = Number(message.timestampUs);
+              if (switching && message.requestId === switching.requestId && Number.isSafeInteger(pts) && pts >= 0) {
+                switching.boundary.resolve(pts);
+              }
+            } else accept(message);
           } finally {
             group.close();
           }
         }
       },
       async readVideo(accept, lost) {
-        for (;;) {
-          const item = await video.nextItem();
-          if (!item) throw new Error("MoQ 视频订阅已关闭");
-          if (item.kind === "gap") {
-            // Budget expiry of an old GOP must not refresh the newer one.
-            if (!(item.error instanceof Errors.Stream && item.error.code === StreamCode.Old)) lost();
-            continue;
+        let delivery = Promise.resolve();
+        const take = (transport) => async (payload, pts, key) => {
+          const pending = switching?.transport === transport ? switching : undefined;
+          if (pending) {
+            if (!key) return;
+            // The result and the first frame travel separately and may arrive in either order.
+            const boundary = await pending.boundary.promise;
+            if (boundary === undefined || pts < boundary || switching !== pending) return;
           }
-          const {group} = item;
-          try {
-            for (let expected = 0; ; expected++) {
-              let frame;
-              try {
-                frame = await group.readFrameIndex();
-              } catch (error) {
-                // A stream reset only invalidates this GOP. A closed subscription
-                // still errors out at the next video.nextItem().
-                // Old groups yield to the live edge without refreshing its new GOP.
-                if (!(error instanceof Errors.Stream && error.code === StreamCode.Old)) lost();
-                break;
-              }
-              if (!frame) break;
-              if (frame.index !== expected) {
-                lost();
-                break;
-              }
-              await accept(frame.payload, frame.timestamp.asMicros(), expected === 0);
+          delivery = delivery.then(async () => {
+            if (stopped || pts <= latestVideoPts) return;
+            if (pending && switching === pending) {
+              media = transport;
+              clearTimeout(feedbackTimer);
+              feedbackTimer = undefined;
+              consumed = sent = -1n;
+            } else if (media !== transport || pending) return;
+            latestVideoPts = pts;
+            try {
+              await accept(payload, pts, key, transport);
+              pending?.finish(true);
+            } catch (error) {
+              pending?.finish(false);
+              throw error;
             }
-          } finally {
-            group.close();
-          }
-        }
+          });
+          await delivery;
+        };
+        const onLoss = (transport) => (request = true) => {
+          if (switching?.transport === transport) {
+            if (request) requestKey(transport);
+          } else if (transport === media && !switching) lost(request);
+        };
+        const readers = [];
+        if (videoStream) readers.push(readVideoStream(videoStream, take("stream"), onLoss("stream")));
+        if (videoDatagrams) readers.push(
+          readVideoDatagrams(videoDatagrams, take("datagram"), onLoss("datagram")).then(() => {
+            throw new Error("MoQ 视频 Datagram 轨已关闭");
+          }),
+        );
+        await Promise.race(readers);
       },
-      requestKey() { void video.refresh().catch(() => {}); },
+      requestKey,
     };
   } catch (error) {
     stream.close();
     throw error;
+  }
+}
+
+async function readVideoStream(video, accept, lost) {
+  for (;;) {
+    const item = await video.nextItem();
+    if (!item) throw new Error("MoQ 视频订阅已关闭");
+    if (item.kind === "gap") {
+      // Budget expiry of an old GOP must not refresh the newer one.
+      if (!(item.error instanceof Errors.Stream && item.error.code === StreamCode.Old)) lost();
+      continue;
+    }
+    const {group} = item;
+    try {
+      for (let expected = 0; ; expected++) {
+        let frame;
+        try {
+          frame = await group.readFrameIndex();
+        } catch (error) {
+          // A stream reset invalidates only this GOP; old groups yield to the live edge.
+          if (!(error instanceof Errors.Stream && error.code === StreamCode.Old)) lost();
+          break;
+        }
+        if (!frame) break;
+        if (frame.index !== expected) {
+          lost();
+          break;
+        }
+        await accept(frame.payload, frame.timestamp.asMicros(), expected === 0);
+      }
+    } finally {
+      group.close();
+    }
   }
 }

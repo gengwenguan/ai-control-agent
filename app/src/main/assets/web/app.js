@@ -8,6 +8,7 @@
   const DEFAULT_JPEG_QUALITY = 60;
   const SWIPE_MODE_STORAGE_KEY = "phone-control-swipe-mode";
   const SCREEN_MODE_STORAGE_KEY = "phone-control-screen-mode";
+  const MOQ_MEDIA_STORAGE_KEY = "phone-control-moq-media-transport";
   const DRAG_DURATION_MS = 32;
   const DRAG_IDLE_MS = 30000;
   const DRAG_PATH = "/api/v1/actions/drag";
@@ -19,6 +20,8 @@
   const VIDEO_STABLE_MS = 5000;
   const METRICS_WINDOW_MS = 3000;
   const CLOCK_SAMPLE_LIFETIME_MS = 30000;
+  const AUDIO_PREROLL_SECONDS = 0.05;
+  const AUDIO_MAX_LEAD_SECONDS = 0.10;
 
   const elements = {
     connection: document.querySelector("#connection"),
@@ -44,6 +47,9 @@
     screenImage: document.querySelector("#screenImage"),
     screenVideo: document.querySelector("#screenVideo"),
     screenMode: document.querySelector("#screenMode"),
+    moqMediaRow: document.querySelector("#moqMediaRow"),
+    moqMediaTransport: document.querySelector("#moqMediaTransport"),
+    moqMediaStatus: document.querySelector("#moqMediaStatus"),
     videoStatus: document.querySelector("#videoStatus"),
     audioToggle: document.querySelector("#audioToggle"),
     audioStatus: document.querySelector("#audioStatus"),
@@ -98,6 +104,7 @@
     moqRecoveryDeadline: 0,
     videoAvailable: false,
     moq: null,
+    moqMediaPreference: loadMoqMediaTransport(),
     audioAvailable: false,
     audioReason: "",
     audioError: "",
@@ -166,6 +173,13 @@
     } catch {
       return "drag";
     }
+  }
+
+  function loadMoqMediaTransport() {
+    try {
+      if (localStorage.getItem(MOQ_MEDIA_STORAGE_KEY) === "datagram") return "datagram";
+    } catch { /* browser storage may be unavailable */ }
+    return "stream";
   }
 
   function loadScreenMode() {
@@ -483,6 +497,10 @@
     return state.screenMode !== "jpeg";
   }
 
+  function canSelectMoqMediaTransport() {
+    return inVideoMode() && state.moq?.mediaDatagrams === true;
+  }
+
   function videoPictureStale() {
     return inVideoMode() && Boolean(state.video) &&
       performance.now() - state.video.lastFrame > VIDEO_STALE_MS;
@@ -538,8 +556,18 @@
       ? "视频模式下，截图间隔与 JPEG 质量不作用于视频。" : "截图间隔与 JPEG 质量仅作用于截图模式。";
     const controlLabel = state.control?.ready ? (state.control.transport.type === "moq" ? "MoQ" : "WSS")
       : state.screenMode === "moq" ? "MoQ 连接中" : "HTTP";
+    const moqMedia = state.video?.mediaTransport === "datagram" ? "MoQ Datagram"
+      : state.video?.mediaTransport === "stream" ? "MoQ 可靠流" : "MoQ 连接中";
     elements.transportStatus.textContent = `控制：${controlLabel}；画面：` +
-      (state.screenMode === "moq" ? "MoQ 视频" : inVideoMode() ? "WSS 视频" : "HTTP 截图");
+      (state.screenMode === "moq" ? moqMedia : inVideoMode() ? "WSS 视频" : "HTTP 截图");
+    elements.moqMediaRow.hidden = !canSelectMoqMediaTransport();
+    const switchingMedia = state.video?.switchingMedia;
+    elements.moqMediaTransport.disabled = state.layoutBusy || state.unlockBusy || Boolean(switchingMedia) ||
+      (state.screenMode === "moq" && !state.video?.mediaTransport);
+    elements.moqMediaTransport.value = switchingMedia || state.moqMediaPreference;
+    elements.moqMediaStatus.textContent = state.screenMode === "moq"
+      ? switchingMedia ? "正在切换，等待新画面…" : (state.video?.mediaTransport ? `当前使用 ${moqMedia}` : moqMedia)
+      : "当前使用 WSS 视频；此设置在切换到 MoQ 时生效。";
     document.querySelectorAll("[data-global-action]").forEach((button) => {
       button.disabled = !state.controlReady || !state.statusConnected ||
         Boolean(state.drag) || state.unlockBusy || state.layoutBusy;
@@ -2159,19 +2187,22 @@
     renderViewerStatus();
   }
 
-  function resetVideoDecoder(video) {
-    if (!video.decoder || video.configuring) return;
+  function resetVideoDecoder(video, request = true) {
+    if (!video.decoder || video.configuring) {
+      if (request && video.mediaTransport === "datagram") video.key?.();
+      return;
+    }
     video.decoder.reset();
     video.decoder.configure(video.config);
     video.metadata.clear();
     video.latest?.frame.close();
     video.latest = null;
     video.waitingForKey = true;
-    video.key();
+    if (request) video.key();
   }
 
   function acknowledgeVideo(video, sequence) {
-    if (state.video === video && sequence > video.acknowledged) {
+    if (state.video === video && video.ack && sequence > video.acknowledged) {
       video.ack(sequence);
       diagnostics?.count("acknowledged");
       video.acknowledged = sequence;
@@ -2210,9 +2241,14 @@
     startAudio();
     video.watchdog = setInterval(() => {
       if (state.video !== video) return;
+      if (video.switchingMedia) return;
       const idleMs = performance.now() - video.lastFrame;
       if (idleMs > VIDEO_STALE_MS && state.frame) {
-        invalidateVideoPicture();
+        if (video.mediaTransport !== "datagram") invalidateVideoPicture();
+        else if (!video.keyRequestedAt) {
+          requestDragEnd(true);
+          clearLocalPointer();
+        }
         renderViewerStatus();
       }
       if (video.type === "moq") {
@@ -2312,6 +2348,8 @@
       }
       video.moqStage = "webtransport";
       session = await connectScreen({url, namespace: endpoint.namespace, instanceId, ticket, signal: dial.signal,
+        mediaTransport: endpoint.mediaDatagrams === true ? state.moqMediaPreference : "stream",
+        allowMediaSwitch: endpoint.mediaDatagrams === true,
         diagnostic: (event) => {
           if (state.video !== video) return;
           if (event.phase.startsWith("webtransport_") || event.phase === "setup_ready") {
@@ -2329,20 +2367,32 @@
           } else if (event.commandType === "action") diagnostics?.record("moq", event);
         }});
       if (state.video !== video || dial.signal.aborted) { session.close(); return; }
+      const setMedia = (transport) => {
+        video.mediaTransport = transport;
+        video.ack = transport === "stream"
+          ? (timestamp) => session.send({type: "videoConsumed", timestampUs: String(timestamp)}) : null;
+      };
+      setMedia(session.mediaTransport || "stream");
       video.subscribeAudio = session.subscribeAudio ?? null;
       startAudio();
       video.key = () => session.requestKey();
-      video.ack = (timestamp) => session.send({type: "videoConsumed", timestampUs: String(timestamp)});
+      video.switchMediaTransport = session.switchMediaTransport;
+      renderViewerStatus();
       void session.closed.then((reason) => fail(reason), fail);
       void session.catalogs().catch(fail);
       void session.readResults((message) => receiveControl(control, message)).catch(fail);
-      await session.readVideo(async (packet, timestamp, first) => {
+      await session.readVideo(async (packet, timestamp, first, transport) => {
+        if (state.video !== video) return;
+        if (transport && transport !== video.mediaTransport) {
+          resetVideoDecoder(video, false);
+          setMedia(transport);
+        }
         diagnostics?.count("received");
         diagnostics?.count("bytes", packet.byteLength);
         try { await consumeVideoPacket(video, packet, timestamp, first); }
         catch (error) { error.retryable = false; throw error; }
       },
-        () => resetVideoDecoder(video));
+        (request) => resetVideoDecoder(video, request));
     } catch (error) {
       fail(error);
     }
@@ -2569,10 +2619,16 @@
       if (now - meta.receivedAt > 250 || now - video.lastFrame > VIDEO_STALE_MS) return;
       const displayAt = video.lastFrame + (meta.timestamp - video.lastTimestampUs) / 1000;
       if (now - displayAt > 250) return;
-      // Align with the latest displayed video PTS, then schedule consecutive PCM blocks.
-      const target = context.currentTime + Math.max(0.015, (displayAt - now) / 1000);
-      const start = Math.max(target, audio.nextTime);
-      if (start - context.currentTime > 0.25 || audio.sources.size >= 16) return;
+      const audioNow = context.currentTime;
+      const videoLead = Math.max(0, (displayAt - now) / 1000);
+      let start = audio.nextTime;
+      if (start <= audioNow) {
+        // Align on startup or underrun. Do not move queued audio with each video frame.
+        const lead = start && audioNow - start > AUDIO_PREROLL_SECONDS ? 0.015 : AUDIO_PREROLL_SECONDS;
+        start = audioNow + Math.max(lead, videoLead);
+      }
+      // Do not extend the queue indefinitely when delayed packets arrive in a burst.
+      if (start - audioNow > Math.min(0.25, videoLead + AUDIO_MAX_LEAD_SECONDS) || audio.sources.size >= 16) return;
       const buffer = context.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
       for (let channel = 0; channel < data.numberOfChannels; channel++) {
         data.copyTo(buffer.getChannelData(channel), {planeIndex: channel, format: "f32-planar"});
@@ -2800,6 +2856,39 @@
         // Keep the selected mode for this page when browser storage is unavailable.
       }
     });
+  });
+
+  elements.moqMediaTransport.addEventListener("change", () => {
+    const next = elements.moqMediaTransport.value;
+    elements.moqMediaTransport.value = state.moqMediaPreference;
+    const video = state.video;
+    if (next === state.moqMediaPreference || !canSelectMoqMediaTransport() ||
+        state.layoutBusy || state.unlockBusy || video?.switchingMedia) return;
+    const save = () => {
+      state.moqMediaPreference = next;
+      try { localStorage.setItem(MOQ_MEDIA_STORAGE_KEY, next); }
+      catch { /* keep the selection for this page */ }
+    };
+    if (state.screenMode !== "moq") {
+      save();
+      renderViewerStatus();
+    } else if (video?.switchMediaTransport) {
+      video.switchingMedia = next;
+      renderViewerStatus();
+      void Promise.resolve().then(() => video.switchMediaTransport(next)).then((ok) => {
+        if (state.video !== video) return;
+        if (ok) save();
+        else showModeNotice("MoQ 媒体切换超时，已保留原传输方式", true);
+      }).catch(() => {
+        if (state.video === video) showModeNotice("无法切换 MoQ 媒体传输", true);
+      }).finally(() => {
+        video.switchingMedia = null;
+        if (state.video === video) renderViewerStatus();
+      });
+    } else if (video?.mediaTransport) {
+      // Older APKs only accept one media subscription per session.
+      void changeLayout(() => { save(); setScreenMode("moq"); });
+    }
   });
 
   resizeViewport();
