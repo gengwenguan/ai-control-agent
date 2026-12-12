@@ -21,6 +21,7 @@ import site.gwghome.aicontrol.capture.FrameStore
 import site.gwghome.aicontrol.capture.PhoneCaptureRouter
 import site.gwghome.aicontrol.capture.ScreenCaptureController
 import site.gwghome.aicontrol.server.ControlHttpServer
+import site.gwghome.aicontrol.server.HubRoomSettings
 import site.gwghome.aicontrol.certificates.DeviceCertificates
 import site.gwghome.aicontrol.tv.TvSetupManager
 
@@ -56,6 +57,7 @@ class RemoteControlService : Service() {
         ).also {
             it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
         }
+        activeHttpServer = httpServer
         activeFrameStore = frameStore
         activeCaptureDemand = phoneCaptureRouter
         isRunning = true
@@ -98,10 +100,13 @@ class RemoteControlService : Service() {
                 captureController != null,
             )
         }
+        if (!profile.isTv) httpServer?.hub?.configure(HubRoomSettings.load(this))
         return START_STICKY
     }
 
     override fun onDestroy() {
+        activeHttpServer = null
+        httpServer?.hub?.configure(null)
         if (profile.isTv) {
             TvSetupManager.get(this).cancel()
         } else {
@@ -228,6 +233,9 @@ class RemoteControlService : Service() {
             private set
         @Volatile private var activeFrameStore: FrameStore? = null
         @Volatile private var activeCaptureDemand: CaptureDemand? = null
+        @Volatile private var activeHttpServer: ControlHttpServer? = null
+        internal fun hubPhase(settings: HubRoomSettings): String =
+            activeHttpServer?.hub?.phaseFor(settings) ?: "disabled"
         val captureStatus: PhoneCaptureState?
             get() = activeFrameStore?.status()?.let {
                 val demand = activeCaptureDemand

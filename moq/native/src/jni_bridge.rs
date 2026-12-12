@@ -5,14 +5,17 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jni::{
     JNIEnv,
     objects::{JByteArray, JObject, JObjectArray, JString},
     sys::{jboolean, jint, jlong, jstring},
 };
 
-use crate::{Identity, bridge::Bridge};
+use crate::{
+    Identity,
+    bridge::{Bridge, HubConfig, MAX_JPEG},
+};
 
 // JNI calls from the polling, encoder and worker threads can overlap stop. A cloned
 // handle stays valid until that call returns; the registry never exposes raw pointers.
@@ -25,6 +28,20 @@ fn handles() -> &'static Mutex<HashMap<jlong, Arc<Bridge>>> {
 
 fn bridge(handle: jlong) -> Option<Arc<Bridge>> {
     handles().lock().unwrap().get(&handle).cloned()
+}
+
+fn register(env: &mut JNIEnv, result: Result<Bridge>) -> jlong {
+    match result {
+        Ok(bridge) => {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            handles().lock().unwrap().insert(id, Arc::new(bridge));
+            id
+        }
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
+            0
+        }
+    }
 }
 
 fn string(env: &mut JNIEnv, string: &JString) -> Result<String> {
@@ -64,17 +81,30 @@ pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_start(
             id,
         )
     })();
-    match result {
-        Ok(bridge) => {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            handles().lock().unwrap().insert(id, Arc::new(bridge));
-            id
-        }
-        Err(error) => {
-            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
-            0
-        }
-    }
+    register(&mut env, result)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_startHub(
+    mut env: JNIEnv,
+    _: JObject,
+    address: JString,
+    room: JString,
+    token: JString,
+    roots: JString,
+    instance: JString,
+    audio: jboolean,
+) -> jlong {
+    let result = (|| -> Result<Bridge> {
+        let config = HubConfig::new(
+            &string(&mut env, &address)?,
+            string(&mut env, &room)?,
+            string(&mut env, &token)?,
+            string(&mut env, &roots)?.into(),
+        )?;
+        Bridge::start_hub(config, string(&mut env, &instance)?, audio != 0)
+    })();
+    register(&mut env, result)
 }
 
 #[unsafe(no_mangle)]
@@ -89,7 +119,7 @@ pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_updateTls(
         let Some(server) = bridge(handle) else {
             return Ok(false);
         };
-        server.identity.update(
+        server.identity.as_ref().context("no listener")?.update(
             chain(&mut env, &certificates)?,
             env.convert_byte_array(key)?,
         )?;
@@ -199,6 +229,33 @@ pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_result(
         Ok(server.result(
             &string(&mut env, &peer)?,
             env.convert_byte_array(data)?.into(),
+        ))
+    };
+    send().unwrap_or(false) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_site_gwghome_aicontrol_server_MoqNative_snapshot(
+    mut env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    peer: JString,
+    seq: jlong,
+    metadata: JByteArray,
+    jpeg: JByteArray,
+) -> jboolean {
+    let send = || -> Result<bool> {
+        let Some(server) = bridge(handle) else {
+            return Ok(false);
+        };
+        if env.get_array_length(&jpeg)? as usize > MAX_JPEG {
+            return Ok(false);
+        }
+        Ok(server.snapshot(
+            &string(&mut env, &peer)?,
+            u64::try_from(seq)?,
+            env.convert_byte_array(metadata)?.into(),
+            env.convert_byte_array(jpeg)?.into(),
         ))
     };
     send().unwrap_or(false) as jboolean

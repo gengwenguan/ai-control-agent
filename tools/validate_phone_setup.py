@@ -74,10 +74,10 @@ class Phone:
     def scroll(self, forward=True):
         screen = re.findall(r"\d+", self.tree[0].get("bounds"))
         width, height = int(screen[2]), int(screen[3])
-        low, high = int(height * .68), int(height * .36)
-        # Drag the card margin so selectable status/address text cannot consume
-        # the gesture; a slower, shorter swipe avoids skipping compact sections.
-        swipe_x = int(width * .08)
+        low, high = int(height * .80), int(height * .20)
+        # Use the outside page margin, clear of selectable addresses and cards.
+        # Overlapping swipes cover the longer connection/permission layout.
+        swipe_x = int(width * .035)
         self.adb("shell", "input", "swipe", str(swipe_x),
                  str(low if forward else high), str(swipe_x),
                  str(high if forward else low), "450")
@@ -184,28 +184,32 @@ class Phone:
         raise AssertionError("Stopped service restarted without opening the app")
 
     def assert_no_service_buttons(self):
-        self.expand_optional()
+        self.find("权限与运行保障")
         buttons = set()
+        labels = set()
         previous = None
         for _ in range(10):
             nodes = self.observe()
             visible = [(node.get("text"), node.get("bounds")) for node in nodes]
             buttons.update(node.get("text") for node in nodes
                            if node.get("class") == "android.widget.Button")
+            labels.update(node.get("text") for node in nodes)
             if visible == previous:
                 break
             previous = visible
             self.scroll()
         assert "启动控制服务（无需屏幕捕获）" not in buttons
         assert "停止远程控制" not in buttons
-        assert "授权系统屏幕捕获（可选）" in buttons
+        assert "屏幕画面" in labels
         return sorted(buttons)
 
-    def expand_optional(self):
-        try:
-            self.tap(self.find("可选增强 · 展开"))
-        except AssertionError:
-            self.find("可选增强 · 收起")
+    def request_capture(self):
+        self.click("屏幕画面")
+        self.click("授权屏幕画面")
+
+    def open_battery(self):
+        self.click("后台运行")
+        self.click("前往设置")
 
     def fresh_image(self):
         with self.opener.open(self.base + "screen/latest.jpg", timeout=8) as response:
@@ -229,40 +233,41 @@ def main():
         assert initial["deviceType"] == "phone"
         assert initial["deviceState"]["interactive"] and not initial["deviceState"]["keyguardLocked"], \
             "Use an awake, unlocked test phone"
-        phone.find("控制服务运行中 · 端口 9080")
+        phone.find("本机服务运行中")
         phone.record("opening phone app automatically starts service",
                      instance=initial["instanceId"])
         buttons = phone.assert_no_service_buttons()
         phone.record("phone home shows status without start/stop buttons", buttons=buttons)
         if args.verify_battery_request:
-            phone.find("电池优化豁免：未允许，后台连接可能受限")
+            phone.find("电池优化豁免未允许 · 后台可能断连")
             phone.screenshot("battery-pending")
-            phone.click("允许后台网络访问")
+            phone.open_battery()
             phone.assert_system()
             phone.screenshot("battery-dialog")
             phone.system_button(False)
-            phone.find("电池优化豁免：未允许，后台连接可能受限")
+            phone.find("电池优化豁免未允许 · 后台可能断连")
             phone.record("battery rejection preserves pending status")
-            phone.click("允许后台网络访问")
+            phone.open_battery()
             phone.system_button(True)
             phone.find("电池优化豁免：已允许")
             phone.record("system battery grant refreshes on return without root")
-        phone.click("查看电池优化设置")
+        phone.open_battery()
         phone.assert_system()
         phone.back()
         phone.find("电池优化豁免：已允许")
         phone.record("granted battery button opens settings")
-        phone.click("管理")
+        phone.click("远程操作")
         phone.click("继续")
         phone.assert_system()
         phone.back()
-        phone.find("无障碍服务：已连接")
+        phone.find("已开启 · 可点击、滑动和输入")
         phone.record("accessibility disclosure and settings link")
-        phone.click("查看通知设置")
+        phone.click("通知权限")
         phone.assert_system()
         phone.back()
-        phone.find("通知权限：已允许")
+        phone.find("已允许")
         phone.record("notification settings link and return")
+        phone.click("锁屏唤醒与厂商设置")
         phone.click("打开应用设置")
         phone.assert_system()
         phone.back()
@@ -272,25 +277,24 @@ def main():
         phone.stop_action()
         phone.record("notification stop intent stops service until app is opened")
         phone.app()
-        phone.find("控制服务运行中 · 端口 9080")
-        phone.expand_optional()
+        phone.find("本机服务运行中")
         status = phone.wait_status()
         assert status["deviceType"] == "phone" and status["controlConnected"]
         if status["capture"]["available"]:
-            phone.find("屏幕捕获：无障碍按需截图可用")
+            phone.find("截图可用 · 实时视频需授权")
         else:
-            phone.find("屏幕捕获：无障碍按需截图不可用，系统屏幕捕获未授权")
+            phone.find("画面不可用 · 点击授权")
         assert not status["deviceState"]["keyguardLocked"]
         assert status["instanceId"] != initial["instanceId"]
         phone.record("reopening app automatically starts a new service without capture")
-        phone.click("授权系统屏幕捕获（可选）")
+        phone.request_capture()
         phone.system_button(False)
         rejected = phone.status()
         assert not rejected["capture"]["mediaProjectionActive"]
         phone.record("screen capture rejection preserves pending status")
-        phone.click("授权系统屏幕捕获（可选）")
+        phone.request_capture()
         phone.system_button(True)
-        phone.find("屏幕捕获：系统授权有效，按需采集")
+        phone.find("屏幕捕获已授权 · 用于截图和实时视频")
         active = phone.status()
         assert active["capture"]["mediaProjectionActive"]
         phone.screenshot("capture-on-demand")
@@ -301,12 +305,12 @@ def main():
         assert idle["capture"]["mode"] == "on_demand"
         assert idle["capture"]["mediaProjectionActive"]
         assert idle["capture"]["latestFrame"]["frameId"] == old_frame["frameId"]
-        phone.find("屏幕捕获：系统授权有效，按需采集")
+        phone.find("屏幕捕获已授权 · 用于截图和实时视频")
         phone.record("idle UI polling does not produce frames")
         fresh = phone.fresh_image()
         assert int(fresh["frameId"]) > int(old_frame["frameId"])
         assert fresh["instanceId"] == active["instanceId"]
-        phone.find("屏幕捕获：系统授权有效，按需采集")
+        phone.find("屏幕捕获已授权 · 用于截图和实时视频")
         phone.record("latest image triggers one fresh capture",
                      frame_before=old_frame["frameId"], frame_after=fresh["frameId"])
         for _ in range(3):

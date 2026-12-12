@@ -20,6 +20,12 @@ info:
     Certificate
     management credentials authenticate the client to camera-hub only; neither
     control listener provides caller authentication. Shell/TV HTTPS is unavailable.
+    MoQ phone APKs from 0.1.84 can opt into a camera-hub remote-control room.
+    The phone initiates raw QUIC to the named Hub using the room device token
+    in SETUP. Screenshots, tap and optional media through a room are served by
+    the Hub's separate /api/v1/remote-control API and use a room controller
+    token. The room feature does not change the routes in this document and
+    is unavailable on TV and in adb_shell mode.
     Server-side action wait timeouts and interrupted request threads cancel
     actions that have not started. Already-started effects may remain; observe
     the UI, screen or drag state before retrying. Client-side read timeouts or

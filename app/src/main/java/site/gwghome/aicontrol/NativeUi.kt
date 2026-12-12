@@ -96,6 +96,34 @@ internal class NativeUi(private val activity: Activity) {
         help?.let { container.addView(text(it), params(6)) }
     }
 
+    data class SettingsRow(val view: View, private val status: TextView) {
+        fun update(value: String, ready: Boolean? = null) {
+            if (status.text.toString() != value) status.text = value
+            status.setTextColor(if (ready == true) GREEN else MUTED)
+        }
+    }
+
+    fun settingsRow(parent: LinearLayout, title: String, action: () -> Unit = {}): SettingsRow {
+        val row = row().apply {
+            minimumHeight = dp(64)
+            setPadding(dp(0), dp(10), dp(0), dp(10))
+            isFocusable = true
+            background = RippleDrawable(ColorStateList.valueOf(0x18027450), shape(WHITE, 8), null)
+            setOnClickListener { action() }
+        }
+        val content = column()
+        content.addView(text(title, 14f, INK, true), params())
+        val state = text("", 12f)
+        content.addView(state, params(4))
+        row.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(text("›", 18f).apply {
+            setPadding(dp(12), 0, 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        parent.addView(row, params(4))
+        return SettingsRow(row, state)
+    }
+
     @Suppress("DEPRECATION")
     fun scroll(content: LinearLayout): ScrollView = ScrollView(activity).apply {
         if (!DeviceProfile.detect(activity).isTv) {

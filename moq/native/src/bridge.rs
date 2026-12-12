@@ -21,6 +21,10 @@ use tokio::task::JoinSet;
 use crate::video::{AccessUnit, DATAGRAM_LIMIT, MAX_PACKET, Video, VideoDatagrams, VideoProgress};
 use crate::{ControlCatalog, Identity, Publication, endpoint_matches, listen};
 
+#[path = "hub.rs"]
+mod hub;
+pub use hub::{HubConfig, MAX_JPEG, SNAPSHOT_AGE};
+
 pub const COMMANDS: &str = "commands";
 pub const RESULTS: &str = "results";
 const VIDEO_FEEDBACK: &str = "video-feedback";
@@ -46,6 +50,13 @@ pub enum Event {
     DragMove {
         id: String,
         message: String,
+    },
+    Snapshot {
+        id: String,
+        seq: u64,
+    },
+    HubStatus {
+        phase: &'static str,
     },
     Video {
         id: String,
@@ -105,6 +116,11 @@ struct Ticket {
 
 enum Reply {
     Result(Bytes),
+    Snapshot {
+        seq: u64,
+        metadata: Bytes,
+        jpeg: Bytes,
+    },
     AllowVideo,
 }
 
@@ -126,19 +142,19 @@ struct Shared {
 
 pub struct Bridge {
     state: Arc<Shared>,
-    pub identity: Arc<Identity>,
-    pub local_addr: SocketAddr,
+    pub identity: Option<Arc<Identity>>,
+    pub local_addr: Option<SocketAddr>,
     pub events: flume::Receiver<Event>,
     stop: watch::Sender<bool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl Bridge {
-    pub fn start(bind: SocketAddr, identity: Arc<Identity>, instance_id: String) -> Result<Self> {
+impl Shared {
+    fn new() -> (Arc<Self>, flume::Receiver<Event>) {
         let (tx, events) = flume::bounded(EVENT_CAPACITY);
         let (video, _) = broadcast::channel(3);
         let (audio, _) = broadcast::channel(3);
-        let state = Arc::new(Shared {
+        let state = Arc::new(Self {
             events: tx,
             video,
             audio,
@@ -147,6 +163,13 @@ impl Bridge {
             alive: AtomicBool::new(false),
             key_frame: Mutex::default(),
         });
+        (state, events)
+    }
+}
+
+impl Bridge {
+    pub fn start(bind: SocketAddr, identity: Arc<Identity>, instance_id: String) -> Result<Self> {
+        let (state, events) = Shared::new();
         let (stop, mut stopped) = watch::channel(false);
         let (ready, startup) = std::sync::mpsc::sync_channel(1);
         let shared = state.clone();
@@ -177,8 +200,8 @@ impl Bridge {
         let local_addr = startup.recv_timeout(Duration::from_secs(3))??;
         Ok(Self {
             state,
-            identity,
-            local_addr,
+            identity: Some(identity),
+            local_addr: Some(local_addr),
             events,
             stop,
             worker: Mutex::new(Some(worker)),
@@ -190,7 +213,7 @@ impl Bridge {
     }
 
     pub fn issue(&self, secret: String, id: String, audio: bool) -> bool {
-        if !self.alive() {
+        if self.identity.is_none() || !self.alive() {
             return false;
         }
         let now = Instant::now();
@@ -235,6 +258,20 @@ impl Bridge {
             return false;
         }
         self.reply(id, Reply::Result(message))
+    }
+
+    pub fn snapshot(&self, id: &str, seq: u64, metadata: Bytes, jpeg: Bytes) -> bool {
+        if self.identity.is_some() || metadata.len() > MAX_MESSAGE || jpeg.len() > MAX_JPEG {
+            return false;
+        }
+        self.reply(
+            id,
+            Reply::Snapshot {
+                seq,
+                metadata,
+                jpeg,
+            },
+        )
     }
 
     fn reply(&self, id: &str, reply: Reply) -> bool {
@@ -345,6 +382,7 @@ async fn peer(
             drag_move_track: Some(DRAG_MOVES.into()),
             drag_move_action_anchor: true,
             media_switch: true,
+            snapshot_track: None,
         }),
         audio,
     )?;
@@ -507,6 +545,7 @@ async fn peer(
                                 notify(Event::Command { id: id.into(), message: format!("clock:{clock}") })?;
                             }
                             Command::Ping => (),
+                            Command::Snapshot => bail!(CloseReason::InvalidCommand),
                         }
                     },
                     reply = replies.recv() => match reply.context("control worker closed")? {
@@ -519,6 +558,7 @@ async fn peer(
                             frames = state.video.subscribe();
                             if allowed { key_frame(state); }
                         }
+                        Reply::Snapshot { .. } => bail!(CloseReason::WorkerError),
                     },
                     wanted = demand.wanted_changed() => {
                         video_stream_wanted = wanted?;
@@ -723,10 +763,20 @@ async fn receive_commands(
     path: &str,
     sender: mpsc::Sender<Envelope>,
 ) -> Result<()> {
+    let (broadcast, commands) = subscribe_commands(incoming, path).await?;
+    // Keep the broadcast handle alive while consuming its track.
+    let _broadcast = broadcast;
+    forward_commands(commands, sender).await
+}
+
+async fn subscribe_commands(
+    incoming: &moq_net::origin::Producer,
+    path: &str,
+) -> Result<(moq_broadcast::Consumer, track::Ordered)> {
     // The browser only learns the private namespace after reading Catalog. A
     // one-shot request would fail if its initial discovery snapshot is empty.
     let mut route = incoming.consume().follow(path, None)?;
-    let (broadcast, mut commands) = tokio::time::timeout(MAX_WAIT, async {
+    tokio::time::timeout(MAX_WAIT, async {
         let broadcast = route.available().await?.context("command route closed")?;
         let subscriber = broadcast
             .track(COMMANDS)?
@@ -743,9 +793,13 @@ async fn receive_commands(
         Ok::<_, anyhow::Error>((broadcast, subscriber.ordered()))
     })
     .await
-    .map_err(|_| CloseReason::CommandTimeout)??;
-    // Keep the broadcast handle alive while consuming its track.
-    let _broadcast = broadcast;
+    .map_err(|_| CloseReason::CommandTimeout)?
+}
+
+async fn forward_commands(
+    mut commands: track::Ordered,
+    sender: mpsc::Sender<Envelope>,
+) -> Result<()> {
     let mut endings = JoinSet::new();
     for expected in 1.. {
         let (command, group) = tokio::time::timeout(MAX_WAIT, async {
@@ -840,6 +894,7 @@ enum Command {
         id: String,
     },
     Ping,
+    Snapshot,
 }
 
 async fn next_command(

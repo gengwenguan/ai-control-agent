@@ -17,7 +17,7 @@ fn main() -> Result<()> {
     let server = Bridge::start("[::1]:0".parse()?, tls, "fixture".into())?;
     ensure!(server.issue("fast-ticket".into(), "fast".into(), true));
     ensure!(server.issue("slow-ticket".into(), "slow".into(), false));
-    println!("{}", server.local_addr.port());
+    println!("{}", server.local_addr.context("listener address")?.port());
     let start = Instant::now();
     let mut next_frame = Instant::now();
     let mut viewers = HashSet::new();
@@ -40,6 +40,7 @@ fn main() -> Result<()> {
         };
         if let Ok(event) = server.events.recv_deadline(next) {
             match event {
+                Event::Snapshot { .. } | Event::HubStatus { .. } => unreachable!("direct listener"),
                 Event::Opened { id } => {
                     server.result(&id, json!({"type":"ready"}).to_string().into());
                 }

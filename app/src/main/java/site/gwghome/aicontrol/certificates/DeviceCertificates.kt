@@ -142,6 +142,10 @@ internal class DeviceCertificates private constructor(context: Context) {
 
     val active: Boolean get() = synchronized(lock) { https?.usable == true }
 
+    val activeControlUrl: String? get() = synchronized(lock) {
+        https?.takeIf { it.usable }?.let { "https://${it.material.domain}:${ControlHttpsServer.PORT}" }
+    }
+
     private fun wake() = synchronized(lock) {
         if (server != null && settings.enabled && blockedGeneration != generation) schedule(0)
     }

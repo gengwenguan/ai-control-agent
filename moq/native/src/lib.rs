@@ -128,6 +128,8 @@ pub struct ControlCatalog {
     pub drag_move_action_anchor: bool,
     #[serde(default)]
     pub media_switch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_track: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -147,6 +149,7 @@ pub struct Publication {
     pub audio: Option<track::Producer>,
     pub audio_datagrams: Option<datagram::Producer>,
     pub results: Option<track::Producer>,
+    pub screenshots: Option<track::Producer>,
     control: Option<ControlCatalog>,
     catalog_index: u64,
     video_config: Option<VideoConfig>,
@@ -157,14 +160,23 @@ impl Publication {
         let mut options = origin::Config::default();
         // The SDK shares one pool across tracks. Idle reclamation must not
         // remove a result before the ordered reader gets a chance to FETCH it.
-        let expiry = if control.is_some() {
+        let snapshots = control
+            .as_ref()
+            .and_then(|item| item.snapshot_track.as_deref());
+        let expiry = if snapshots.is_some() {
+            bridge::SNAPSHOT_AGE
+        } else if control.is_some() {
             RESULTS_MAX_AGE
         } else {
             VIDEO_MAX_AGE
         };
         options.pool = cache::Pool::new(
             cache::Config::default()
-                .with_capacity(512 * 1024)
+                .with_capacity(if snapshots.is_some() {
+                    8 * 1024 * 1024
+                } else {
+                    512 * 1024
+                })
                 .with_expiry(expiry),
         );
         let origin = moq_tokio::origin::spawn_config(options);
@@ -198,6 +210,16 @@ impl Publication {
                     .context("create results track")
             })
             .transpose()?;
+        let screenshots = snapshots
+            .map(|name| {
+                broadcast
+                    .create_track(
+                        name,
+                        track::Info::default().with_max_age(bridge::SNAPSHOT_AGE),
+                    )
+                    .context("create snapshot track")
+            })
+            .transpose()?;
         let audio = audio
             .then(|| {
                 broadcast
@@ -215,11 +237,9 @@ impl Publication {
                 .create_datagrams(name, datagram::Info::default())
                 .with_context(|| format!("create {name} track"))
         };
-        let video_datagrams = control
-            .is_some()
-            .then(|| live_datagrams(VIDEO_DATAGRAM))
-            .transpose()?;
-        let audio_datagrams = (control.is_some() && audio.is_some())
+        let direct = control.is_some() && snapshots.is_none();
+        let video_datagrams = direct.then(|| live_datagrams(VIDEO_DATAGRAM)).transpose()?;
+        let audio_datagrams = (direct && audio.is_some())
             .then(|| live_datagrams(AUDIO_DATAGRAM))
             .transpose()?;
         let mut publication = Self {
@@ -231,6 +251,7 @@ impl Publication {
             audio,
             audio_datagrams,
             results,
+            screenshots,
             control,
             catalog_index: 0,
             video_config: None,

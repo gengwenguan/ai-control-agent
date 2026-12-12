@@ -105,8 +105,7 @@ def main():
             phone = Phone(SimpleNamespace(adb="adb", device=args.adb_serial,
                                          output=args.output, base_url=http))
             phone.app()
-            phone.expand_optional()
-            phone.click("授权系统屏幕捕获（可选）")
+            phone.request_capture()
             phone.system_button(True)
             assert phone.status()["capture"]["mediaProjectionActive"]
         jpeg = context.request.get(base + "/api/v1/screen/latest.jpg")

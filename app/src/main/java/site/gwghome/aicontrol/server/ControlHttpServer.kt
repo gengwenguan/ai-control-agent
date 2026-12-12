@@ -84,10 +84,13 @@ class ControlHttpServer(
     private val instanceId = UUID.randomUUID().toString()
     private val connectionSocket = ThreadLocal<Socket>()
     internal val diagnostics = WebDiagnostics(java.io.File(appContext.filesDir, "web-diagnostics"))
-    internal val moq = MoqVideoController(instanceId, this, backend,
-        stream = { videoStream?.invoke()?.takeIf { !profile.isTv && frameStore.status().projectionActive } },
-        audio = { if (audioUnavailableReason() == null) audioStream?.invoke() else null },
-    )
+    private val projectionVideo: () -> VideoStream? =
+        { videoStream?.invoke()?.takeIf { !profile.isTv && frameStore.status().projectionActive } }
+    private val playbackAudio: () -> AudioStream? =
+        { if (audioUnavailableReason() == null) audioStream?.invoke() else null }
+    internal val moq = MoqVideoController(instanceId, this, backend, projectionVideo, playbackAudio)
+    internal val hub = MoqHubController(appContext, instanceId, this, backend, projectionVideo, playbackAudio,
+        supportsAudio = { opusEncoderAvailable })
 
     internal fun executeConnection(socket: Socket, input: InputStream, temporary: TempFileManager) {
         connectionSocket.set(socket)
@@ -771,6 +774,20 @@ class ControlHttpServer(
     private fun requestedLatestFrame(): ScreenFrame? {
         val demand = captureDemand?.invoke()
         return if (demand != null) demand.requestFrame() else frameStore.latest()
+    }
+
+    internal fun hubSnapshot(seq: Long): Pair<ByteArray, ByteArray> {
+        var jpeg = ByteArray(0)
+        val result = actionAttempt {
+            val frame = requestedLatestFrame() ?: throw ApiProblem(
+                Response.Status.SERVICE_UNAVAILABLE, "frame_unavailable", "当前没有可用的屏幕画面")
+            if (frame.jpeg.size !in 1..2 * 1024 * 1024) throw ApiProblem(
+                Response.Status.SERVICE_UNAVAILABLE, "frame_too_large", "当前画面无法通过 Hub 传输")
+            ApiResult(Response.Status.OK, frameJson(frame).toString()).also { jpeg = frame.jpeg }
+        }
+        return JSONObject().put("type", "snapshot").put("seq", seq).put("instanceId", instanceId)
+            .put("httpStatus", result.status.requestStatus).put("body", JSONObject(result.body))
+            .toString().toByteArray(Charsets.UTF_8) to jpeg
     }
 
     private fun frameResponse(path: String): Response {

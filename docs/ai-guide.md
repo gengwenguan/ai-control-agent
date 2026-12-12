@@ -24,13 +24,25 @@
 `http://设备地址:9080/api/v1/status`。路径以 `/` 开头，不要接在 `/api/v1/guide` 后面。
 使用用户提供且已经可访问的地址；`server.host` 是监听地址，不能用作客户端地址。
 
-手机首页“可选增强 → 域名与 HTTPS”配置成功后，也可读取
+手机首页“域名直连 · HTTPS”配置成功后，也可读取
 `https://phone-02.example.com:9443/api/v1/guide`，并以该 HTTPS origin 调用所有原接口。
 域名配置区会分别展示 HTTPS 是否已生效与 Hub 的签发/续期异常、下次尝试时间。
 续期失败不影响仍有效的旧证书；旧证书到期后不再接受新 HTTPS 连接。
 两个监听共用 `instanceId`、帧与动作去重缓存，换证不重启控制后端。
 `runtime.https.active` 只表示本机监听和证书就绪，外部访问仍需实际验证。
 证书配置、Token、CSR 和私钥只由手机本地设置管理，不从远控 API 读取或修改。
+
+MoQ 手机版 0.1.84 起还可加入 Hub 远控房间。若给的是 **Hub 地址、房间 ID 和控制端令牌**，
+请对 Hub 调用 `/api/v1/remote-control/rooms/{roomId}/status`、`/screen/latest.jpg`、
+`/actions/tap`（后两个路径接在同一房间前缀下），并发送 `Authorization: Bearer <控制端令牌>`。
+先确认 `connected`，再从截图的 `X-Frame-Metadata` 读取 `instanceId` 和 `frameId`，
+用相对该图的归一化坐标点按。连接重置或执行结果未知时，重新观察画面再操作。
+房间视频和可选播放音频由 `/screen/video` 和 `/screen/audio` 按需提供，使用 Hub 的长度前缀媒体格式。
+手机填的设备令牌仅供加入房间，控制端使用创建房间时得到的控制端令牌。
+0.1.86 的手机首页还可复制 Hub 0.6.2 的浏览器控制链接：
+`https://hub.example.com:8443/phone-control?room=phone-01#token=<控制端令牌>`。
+它直接打开专用远控页，无需管理员登录。AI 使用 HTTP 接口时应读取房间与片段中的
+控制端令牌，再将令牌放入 Bearer 请求头；不要把完整链接当作状态 API。
 
 AI 的运行环境需要有可访问该手机地址的 HTTP GET/POST 工具。
 截图判断还需要下载并查看图片的能力。只会阅读网页、无法发 POST 的 AI

@@ -54,6 +54,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".ConnectionSettingsActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>
