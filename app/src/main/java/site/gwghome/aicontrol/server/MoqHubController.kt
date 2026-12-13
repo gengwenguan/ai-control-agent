@@ -101,9 +101,19 @@ internal class MoqHubController(
                     peer = id
                     control = ControlSession(instanceId, server, backend, { text ->
                         check(MoqNative.result(connection, id, text.toByteArray(Charsets.UTF_8)))
-                    }, { MoqNative.closePeer(connection, id) }).also { it.start() }
+                    }, { MoqNative.closePeer(connection, id) }, dragErrorsOnly = true).also { it.start() }
                 }
                 "command" -> if (peer == id && !stopping) control?.receive(event.getString("message"))
+                "dragMove" -> if (peer == id && !stopping) control?.receiveMove(event.getString("message"))
+                "clockProbe" -> if (peer == id) {
+                    val receivedUs = System.nanoTime() / 1_000
+                    val reply = JSONObject().put("type", "clock")
+                        .put("id", event.getLong("seq").toString()).put("instanceId", instanceId)
+                        .put("receiveTimeUs", receivedUs.toString())
+                        .put("sendTimeUs", (System.nanoTime() / 1_000).toString())
+                    // A full reply queue discards this optional sample.
+                    MoqNative.result(connection, id, reply.toString().toByteArray(Charsets.UTF_8))
+                }
                 "snapshot" -> if (peer == id && !stopping) {
                     val seq = event.getLong("seq")
                     picture?.interrupt()

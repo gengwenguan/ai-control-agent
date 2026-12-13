@@ -43,6 +43,15 @@ MoQ 手机版 0.1.84 起还可加入 Hub 远控房间。若给的是 **Hub 地�
 `https://hub.example.com:8443/phone-control?room=phone-01#token=<控制端令牌>`。
 它直接打开专用远控页，无需管理员登录。AI 使用 HTTP 接口时应读取房间与片段中的
 控制端令牌，再将令牌放入 Bearer 请求头；不要把完整链接当作状态 API。
+手机 0.1.87 配合 Hub 0.6.5 起，中继还支持 `/actions/swipe` 和 `/actions/global`。
+先检查 `swipeSupported`、`globalActionsSupported`；滑动传所见帧引用、归一化
+`from` / `to` 和 `durationMs`（50–5000，默认 300），系统按键传当前 `instanceId`
+和 `action`（`BACK`、`HOME`、`RECENTS`），两者均需新的 `requestId`。
+旧手机仍只支持点击；能力不足时 Hub 返回 501，不发送不兼容指令。
+手机 0.1.88 配合 Hub 0.6.6 时，支持视频的房间可通过 `/clock` 取得与视频帧同源的校时回执，
+网页随之显示手机采样到浏览器绘制的延时估值。它不计输入响应，截图模式不测延时。
+新版 Hub 网页的持续拖动使用独立的 MoQ 控制通道；房间状态中的
+`dragDatagramSupported` 表示手机支持这条通道。AI 仍使用房间指南中的 HTTPS 滑动接口。
 
 AI 的运行环境需要有可访问该手机地址的 HTTP GET/POST 工具。
 截图判断还需要下载并查看图片的能力。只会阅读网页、无法发 POST 的 AI

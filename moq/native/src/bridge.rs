@@ -55,6 +55,10 @@ pub enum Event {
         id: String,
         seq: u64,
     },
+    ClockProbe {
+        id: String,
+        seq: u64,
+    },
     HubStatus {
         phase: &'static str,
     },
@@ -383,6 +387,8 @@ async fn peer(
             drag_move_action_anchor: true,
             media_switch: true,
             snapshot_track: None,
+            actions: None,
+            video_clock: None,
         }),
         audio,
     )?;

@@ -130,6 +130,10 @@ pub struct ControlCatalog {
     pub media_switch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_track: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_clock: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Eq)]

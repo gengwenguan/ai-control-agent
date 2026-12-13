@@ -44,6 +44,7 @@ Web 主页面保留方向与确认；“页面控件”一键打开更多设置�
 手机的 HTTPS Web 通过 `/api/v1/control` WSS 或 MoQ 控制轨道发送动作，并与 HTTP 共用校验和去重。
 电视不启用 MoQ，`status.moq.available` 为 `false`；旧 APK 可能没有 `moq` 字段。
 Hub 远控房间的主动接入仅面向 MoQ 手机 APK；电视及独立 TV Shell 继续使用本指南的直连接口。
+Hub 网页通过 `drag-moves` 传输的持续拖动也仅用于这种手机房间。
 新版 `status.app` 提供服务代码版本，`status.diagnostics.web` 提供诊断查询入口。
 `GET /api/v1/diagnostics/web?sessionId=<诊断编号>` 返回近期 Web 日志及关联 MoQ 关闭记录；
 沿用现有 API 的无调用者鉴权模型。自动上传要求同源 HTTPS；电视 Shell/HTTP 页面

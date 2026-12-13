@@ -40,7 +40,9 @@ fn main() -> Result<()> {
         };
         if let Ok(event) = server.events.recv_deadline(next) {
             match event {
-                Event::Snapshot { .. } | Event::HubStatus { .. } => unreachable!("direct listener"),
+                Event::Snapshot { .. } | Event::ClockProbe { .. } | Event::HubStatus { .. } => {
+                    unreachable!("direct listener")
+                }
                 Event::Opened { id } => {
                     server.result(&id, json!({"type":"ready"}).to_string().into());
                 }

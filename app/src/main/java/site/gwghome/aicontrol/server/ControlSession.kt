@@ -129,7 +129,7 @@ internal class ControlSession(
                             server.controlProblem(NanoHTTPD.Response.Status.CONFLICT, "drag_not_owned",
                                 "该控制连接未建立此拖动，请重新按下")
                         else -> server.actionAttempt {
-                            val beforeLift = errorsOnlyId != null && request.phase == DragPhase.MOVE &&
+                            val beforeLift = dragErrorsOnly && request.phase == DragPhase.MOVE &&
                                 request.boundary && request.body.opt("beforeLift") == true
                             server.executeAction(request.path, request.body, immediateIfUnchanged = beforeLift)
                         }

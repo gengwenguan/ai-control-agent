@@ -9,7 +9,16 @@ use super::*;
 pub const MAX_JPEG: usize = 2 * 1024 * 1024;
 pub const SNAPSHOT_AGE: Duration = Duration::from_secs(6);
 const SCREENSHOTS: &str = "screenshots";
-const TAP: &str = "/api/v1/actions/tap";
+const ACTIONS: [&str; 4] = ["tap", "swipe", "global", "drag"];
+
+fn supported_action(path: &str) -> bool {
+    path.strip_prefix("/api/v1/actions/")
+        .is_some_and(|name| ACTIONS.contains(&name))
+}
+
+#[cfg(test)]
+#[path = "hub_tests.rs"]
+mod tests;
 
 pub struct HubConfig {
     url: Url,
@@ -122,10 +131,12 @@ async fn connect(
             commands_track: COMMANDS.into(),
             results_track: RESULTS.into(),
             video_feedback_track: String::new(),
-            drag_move_track: None,
-            drag_move_action_anchor: false,
+            drag_move_track: Some(DRAG_MOVES.into()),
+            drag_move_action_anchor: true,
             media_switch: false,
             snapshot_track: Some(SCREENSHOTS.into()),
+            actions: Some(ACTIONS.iter().map(|name| (*name).into()).collect()),
+            video_clock: Some(true),
         }),
         audio,
     ) else {
@@ -158,8 +169,12 @@ async fn connect(
         return "connect_failed";
     };
     let work = async {
-        let (_route, commands) = subscribe_commands(&incoming, &commands_namespace).await?;
-        run_control(&mut publication, commands, id, instance, state).await
+        let (route, commands) = subscribe_commands(&incoming, &commands_namespace).await?;
+        let mut moves = route.datagrams(DRAG_MOVES).ok();
+        if let Some(moves) = &mut moves {
+            moves.set_priority(32);
+        }
+        run_control(&mut publication, commands, moves, id, instance, state).await
     };
     let phase = tokio::select! {
         result = work => match result {
@@ -176,6 +191,7 @@ async fn connect(
 async fn run_control(
     publication: &mut Publication,
     commands: track::Ordered,
+    mut moves: Option<datagram::Consumer>,
     id: &str,
     instance: &str,
     state: &Shared,
@@ -207,6 +223,8 @@ async fn run_control(
         let mut audio_frames = state.audio.subscribe();
         let mut allow_video = false;
         let mut waiting_for_key = false;
+        let mut action_seq = 0;
+        let mut move_seq = 0;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
@@ -216,11 +234,12 @@ async fn run_control(
                     match command.message {
                         Command::Action { request_id, path, body } => {
                             ensure!(
-                                path == TAP
+                                supported_action(&path)
                                     && body["requestId"].as_str() == Some(&request_id)
                                     && body["instanceId"].as_str() == Some(instance),
                                 CloseReason::InvalidCommand
                             );
+                            action_seq = command.seq;
                             let message = serde_json::json!({ "path": path, "body": body }).to_string();
                             notify(Event::Command { id: id.into(), message })?;
                         }
@@ -230,6 +249,13 @@ async fn run_control(
                                 notify(Event::Snapshot { id: id.into(), seq: command.seq })?;
                             }
                         }
+                        Command::Clock { id: probe_id } => {
+                            // No action queue or transport shutdown if a timing
+                            // sample cannot be delivered to the Android worker.
+                            if probe_id == command.seq.to_string() {
+                                let _ = notify(Event::ClockProbe { id: id.into(), seq: command.seq });
+                            }
+                        }
                         Command::VideoConsumed { timestamp_us } => {
                             if let Ok(pts) = timestamp_us.parse() {
                                 let _ = video.acknowledge(pts);
@@ -237,6 +263,26 @@ async fn run_control(
                         }
                         Command::Ping => (),
                         _ => bail!(CloseReason::InvalidCommand),
+                    }
+                }
+                packet = async { moves.as_mut().unwrap().recv().await }, if moves.is_some() => {
+                    match packet {
+                        Ok(Some(packet)) => {
+                            let seq = packet.timestamp.value();
+                            if seq > move_seq && packet.payload.len() <= MAX_MOVE_DATAGRAM
+                                && let Ok(movement) = serde_json::from_slice::<DragMove>(&packet.payload)
+                                && action_seq != 0 && movement.after_command_seq == action_seq
+                            {
+                                move_seq = seq;
+                                if state.events.len() < EVENT_CAPACITY / 2 {
+                                    let message = serde_json::json!({
+                                        "path": "/api/v1/actions/drag", "body": movement.body
+                                    }).to_string();
+                                    let _ = notify(Event::DragMove { id: id.into(), message });
+                                }
+                            }
+                        }
+                        Ok(None) | Err(_) => moves = None,
                     }
                 }
                 reply = replies.recv() => match reply.context("control worker stopped")? {
