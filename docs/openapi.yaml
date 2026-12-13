@@ -496,6 +496,15 @@ paths:
         A capable server reports status.moq.mediaDatagrams and also advertises
         `video-datagram` (ai-control.screen.fragments.v1) and, when audio is
         available, `audio-datagram` (ai-control.audio.v1) in the same Catalog.
+        If status.moq.videoDatagramRepair is true, the client may append
+        `?videoRepair=1` to the WebTransport CONNECT URL to opt into selective
+        video repair for that connection. Omit it for the default, no repair.
+        This option does not select Datagram mode. Retries preserve the original
+        Group ID and bytes. A video fragment may be retried up to three times,
+        excluding the original, and only before the source frame has spent 200 ms
+        in the send cache. The built-in browser waits up to 200 ms when opted in
+        and 100 ms otherwise, subject to its six-frame window. Audio is not retried.
+        Admission tickets still use SETUP.
         When Catalog control.mediaSwitch is true, subscribe to both video
         tracks and to both audio tracks when playing audio. The sender selects
         one media pair per session. The reliable setMediaTransport command
@@ -1878,6 +1887,9 @@ components:
             mediaDatagrams:
               type: boolean
               description: Optional phone capability for experimental MoQ audio and video Datagram tracks.
+            videoDatagramRepair:
+              type: boolean
+              description: Optional phone direct capability for connection-scoped selective video Datagram repair. Off unless requested.
             subscribers:
               type: integer
               minimum: 0

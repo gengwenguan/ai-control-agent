@@ -17,11 +17,28 @@
  		// Nothing drives the connection anymore, so no close goes out and no timer fires: publish
  		// its end now rather than leave every waiter hanging. After a normal end it is already
  		// published, and this keeps it. The endpoint hears the end too, since the application can
-@@ -518,6 +521,17 @@
+@@ -518,6 +521,34 @@
  		self.0.state.lock().inner.datagrams().max_size()
  	}
  
 +	/// Register a lazy source. Dropping its last handle asynchronously cancels it.
++	pub fn scheduled_datagram_source(
++		&self,
++		source: Box<dyn kuic::datagram::ScheduledSource>,
++		options: kuic::datagram::SourceOptions,
++	) -> Option<moq_net::transport::DatagramSourceHandle> {
++		let id = self
++			.0
++			.state
++			.lock()
++			.inner
++			.datagrams()
++			.add_scheduled_source(source, options)
++			.ok()?;
++		Some(self.0.shared.sources.handle(id))
++	}
++
++	/// Register a source in its subscription's ordinary send group.
 +	pub fn datagram_source(
 +		&self,
 +		source: Box<dyn kuic::datagram::Source>,
@@ -35,7 +52,7 @@
  	/// The peer's UDP address
  	///
  	/// If [`kuic::server::Config::migration`] is `true`, clients may change addresses at will, e.g. when
-@@ -691,6 +705,7 @@
+@@ -691,6 +722,7 @@
  
  #[derive(Debug, Default)]
  pub(crate) struct Shared {
@@ -144,7 +161,7 @@
  #[derive(Debug, Error, Clone, PartialEq, Eq)]
 --- a/src/quic/web/session.rs
 +++ b/src/quic/web/session.rs
-@@ -1090,6 +1090,21 @@
+@@ -1090,6 +1090,30 @@
  	fn poll_recv_datagram(&self, waiter: &Waiter) -> Poll<Result<Bytes, Error>> {
  		Self::poll_recv_datagram(self, waiter)
  	}
@@ -155,6 +172,15 @@
 +		options: moq_net::transport::poll::SendOptions<'_, send::Group>,
 +	) -> Option<moq_net::transport::DatagramSourceHandle> {
 +		let header = self.web().map_or_else(Bytes::new, |web| web.header_datagram.clone());
++		if let Some(policy) = source.schedule() {
++			return self.conn.scheduled_datagram_source(
++				Box::new(DatagramSource { source, header }),
++				kuic::datagram::SourceOptions {
++					fresh_rank: policy.fresh_rank,
++					repair_rank: policy.repair.map(|r| r.rank),
++				},
++			);
++		}
 +		self.conn.datagram_source(
 +			Box::new(DatagramSource { source, header }),
 +			send::Options {
@@ -166,10 +192,11 @@
  	fn max_datagram_size(&self) -> usize {
  		Self::max_datagram_size(self)
  	}
-@@ -1143,6 +1158,33 @@
+@@ -1142,6 +1166,42 @@
+ 		self.conn.poll_stale(waiter, stale).map(|stale| match stale {
  			true => moq_net::transport::Liveness::Stale,
  			false => moq_net::transport::Liveness::Live,
- 		})
++		})
 +	}
 +}
 +
@@ -185,24 +212,32 @@
 +
 +impl kuic::datagram::Source for DatagramSource {
 +	fn next_datagram(&mut self, max_size: usize) -> Option<Bytes> {
++		kuic::datagram::ScheduledSource::next_datagram(self, max_size, None).map(|p| p.payload)
++	}
++}
++
++impl kuic::datagram::ScheduledSource for DatagramSource {
++	fn next_datagram(&mut self, max_size: usize, hint: Option<u64>) -> Option<kuic::datagram::Outgoing> {
 +		let max = max_size.checked_sub(self.header.len())?;
-+		let payload = self.source.next_datagram(max)?;
++		let moq_net::transport::OutgoingDatagram { id, payload } = self.source.next_datagram(max, hint)?;
 +		if payload.len() > max {
 +			return None;
 +		}
 +		if self.header.is_empty() {
-+			return Some(payload);
++			return Some(kuic::datagram::Outgoing { id, payload });
 +		}
 +		let mut encoded = bytes::BytesMut::with_capacity(self.header.len() + payload.len());
 +		encoded.extend_from_slice(&self.header);
 +		encoded.extend_from_slice(&payload);
-+		Some(encoded.freeze())
++		Some(kuic::datagram::Outgoing {
++			id,
++			payload: encoded.freeze(),
+ 		})
  	}
  }
- 
 --- /dev/null
 +++ b/src/quic/web/source_tests.rs
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,500 @@
 +use super::*;
 +use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::task::ready;
@@ -213,7 +248,7 @@
 +	budget: Arc<AtomicUsize>,
 +}
 +impl moq_net::transport::DatagramSource for Packet {
-+	fn next_datagram(&mut self, max: usize) -> Option<Bytes> {
++	fn next_datagram(&mut self, max: usize, _: Option<u64>) -> Option<moq_net::transport::OutgoingDatagram> {
 +		self.budget.store(max, Ordering::Relaxed);
 +		let Poll::Ready(data) = self.data.poll(&self.waiter, |value| {
 +			if value.is_some() {
@@ -225,7 +260,10 @@
 +			return None;
 +		};
 +		drop(data);
-+		self.data.lock().take()
++		self.data
++			.lock()
++			.take()
++			.map(|payload| moq_net::transport::OutgoingDatagram { id: None, payload })
 +	}
 +}
 +
@@ -286,6 +324,7 @@
 +		&mut self,
 +		waiter: &kio::Waiter,
 +		max: usize,
++		_: Option<u64>,
 +	) -> Poll<moq_net::Result<Option<moq_net::datagram::Datagram>>> {
 +		self.polls.fetch_add(1, Ordering::Relaxed);
 +		let state = ready!(self.state.poll(waiter, |value| {
@@ -500,8 +539,8 @@
 +		}
 +	}
 +	impl moq_net::transport::DatagramSource for Owned {
-+		fn next_datagram(&mut self, max: usize) -> Option<Bytes> {
-+			self.packet.next_datagram(max)
++		fn next_datagram(&mut self, max: usize, hint: Option<u64>) -> Option<moq_net::transport::OutgoingDatagram> {
++			self.packet.next_datagram(max, hint)
 +		}
 +	}
 +	tokio::time::timeout(Duration::from_secs(5), async {

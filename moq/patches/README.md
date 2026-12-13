@@ -20,7 +20,7 @@ The patches include upstream-source regression fixtures for later maintenance.
 
 `datagram::Producer::set_source(Arc<dyn SourceFactory>)` must run before consumers
 exist. Each subscription gets an independent `Source`; cloning a reader copies its
-cursor. `poll_datagram(waiter, max_size)` returns one packet or registers the waiter
+cursor. `poll_datagram(waiter, max_size, None)` returns one packet or registers the waiter
 and returns `Pending`. Finish/error terminates that reader. `Producer::finish()`
 interrupts source tracks. Native QUIC invokes the callback only when congestion
 control and pacing permit packet construction. Other transports/local readers can
@@ -42,3 +42,11 @@ phone's existing direct Datagram media path; Hub room media remains reliable.
 QUIC ACK/congestion control remain active. This adds no media ACK, credit or
 periodic playback report. Empty sender queues do not prove successful decoding
 or display. Stream/WSS feedback remains in place.
+
+`set_scheduled_source(factory, options)` opts a native publisher into ranked
+connection-local scheduling. If `options.repair` is set, the original MoQ key
+tags the encoded DATAGRAM locally. QUIC loss can call that same reader with
+`Some(key)`; it may return only the original object or decline without ending
+the fresh reader. A late ACK cancels outstanding hints. The [direct phone
+design](../../docs/design/datagram-direct-minimal.md) documents the actual call sites,
+tracking bounds, retry limits, and the opt-in browser test.

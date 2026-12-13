@@ -483,8 +483,10 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
         if (frames <= duringDelay + 20) throw new Error("video feedback blocked behind FIN");
         const framesDuringFinDelay = frames - duringDelay;
         results.splice(1);
-        const nextKey = keys.length + 1;
         await delay(140);
+        // A prior refresh can finish during the settling delay. Count only
+        // IDRs that arrive after this request.
+        const nextKey = keys.length + 1;
         const requestedAt = performance.now();
         fast.requestKey();
         await waitFor(() => keys.length === nextKey || fastError, "NEW_GROUP_REQUEST produced no IDR");
@@ -661,9 +663,10 @@ BRIDGE_TEST = """async ({port, fingerprint, delayedKey}) => {
 def main():
     delayed_key = "--delayed-key" in sys.argv
     datagram_media = "--datagram-media" in sys.argv
+    udp = next((arg for arg in sys.argv if arg in ("--udp-repair","--udp-no-repair")), None)
     full_bridge = "--bridge" in sys.argv or delayed_key
     fixture, bundle = map(lambda name: Path(name).resolve(),
-                          (arg for arg in sys.argv[1:] if arg not in ("--bridge", "--delayed-key", "--datagram-media")))
+                          (arg for arg in sys.argv[1:] if arg not in ("--bridge", "--delayed-key", "--datagram-media",udp)))
     with tempfile.TemporaryDirectory(prefix="moq-catalog-") as tmp:
         folder = Path(tmp)
         subprocess.run(
@@ -699,7 +702,7 @@ def main():
                 [fixture, folder / "cert.der", folder / "key.der"],
                 stdout=subprocess.PIPE, text=True,
                 env={**os.environ, "RUST_BACKTRACE": "1", "MOQ_FIXTURE_KEY_DELAY_MS": "500" if delayed_key else "0",
-                     **({"MOQ_FIXTURE_FRAGMENT_VIDEO": "1"} if datagram_media else {})},
+                     **({"MOQ_FIXTURE_FRAGMENT_VIDEO": "1"} if datagram_media or udp else {})},
             ) as server:
                 try:
                     with selectors.DefaultSelector() as selector:
@@ -708,6 +711,10 @@ def main():
                             raise TimeoutError("WebTransport fixture did not bind")
                         port = int(server.stdout.readline())
                     with sync_playwright() as playwright:
+                        if udp:
+                            from moq_udp_repair import verify
+                            verify(playwright, page_server.server_port, folder, port, fingerprint, udp == "--udp-repair")
+                            return
                         browser = playwright.chromium.launch()
                         page = browser.new_page()
                         opened = []

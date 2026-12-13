@@ -17,7 +17,7 @@ class Handler(web_multitouch.Handler):
             status = json.loads(body)
             status["video"] = {"available": True, "active": True, "subscribers": 1}
             status["moq"] = {"available": True, "protocolVersion": "moq-transport-22",
-                             "url": "/api/v1/moq", "mediaDatagrams": True,
+                             "url": "/api/v1/moq", "mediaDatagrams": True, "videoDatagramRepair": True,
                              "namespace": f'ai-control/{status["instanceId"]}/screen'}
             body = json.dumps(status).encode()
         super().respond(body, mime, code, headers)
@@ -94,7 +94,7 @@ CanvasRenderingContext2D.prototype.drawImage=function(...args) {
 """
 
 MOQ_FIXTURE = """
-export async function connectScreen({signal, mediaTransport}) {
+export async function connectScreen({url, signal, mediaTransport}) {
   const fixture=window.moqFixture;
   fixture.attempts++;
   if(fixture.hang) return new Promise(()=>{});
@@ -104,6 +104,7 @@ export async function connectScreen({signal, mediaTransport}) {
   const closed=new Promise(resolve=>ended=resolve);
   const session={
     mediaTransport,
+    repair:new URL(url).searchParams.get("videoRepair"),
     closed, catalogs:()=>new Promise(()=>{}),
     readResults(fn) {
       results=fn;
@@ -240,6 +241,20 @@ class WebVideoRecoveryTest(unittest.TestCase):
           moqFixture.messages.some(x=>x.type==='videoConsumed')""")
         self.assertEqual("当前使用 MoQ 可靠流", self.page.locator("#moqMediaStatus").text_content())
         self.assertEqual("stream", self.page.evaluate("localStorage.getItem('phone-control-moq-media-transport')"))
+
+    def test_datagram_repair_opt_in_is_per_connection_and_initially_off(self):
+        self.start_moq(hot_switch=True)
+        web_restart.select_setting(self.page, "#moqMediaTransport", "datagram")
+        self.page.locator("#openPanel").click()
+        toggle = self.page.locator("#moqRepair")
+        self.assertFalse(toggle.is_checked())
+        for checked in (True, False):
+            toggle.set_checked(checked)
+            self.page.wait_for_function(
+                """expected => moqFixture.sessions.at(-1).repair===expected &&
+                    moqFixture.sessions.at(-2)?.stopped && !document.querySelector('#screenVideo').hidden""",
+                arg="1" if checked else None)
+        self.assertEqual([None, "1", None], self.page.evaluate("moqFixture.sessions.map(s=>s.repair)"))
 
     def test_moq_media_switch_keeps_picture_and_control_on_the_original_session(self):
         self.start_moq(hot_switch=True)

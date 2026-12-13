@@ -13,7 +13,7 @@ function packet(id, {key = false, index = 0, count = 1} = {}) {
   return {payload, timestamp: {value: id * 65536 + index}};
 }
 
-function fixture(t) {
+function fixture(t, options) {
   let now = 0, receive;
   t.mock.method(performance, "now", () => now);
   t.mock.timers.enable({apis: ["setTimeout"]});
@@ -22,7 +22,7 @@ function fixture(t) {
   const done = readVideoDatagrams({
     recv: () => new Promise((resolve) => { receive = resolve; }),
     close() {},
-  }, (_, id, key) => events.push({id, key}), requestKey => events.push({requestKey}));
+  }, (_, id, key) => events.push({id, key}), requestKey => events.push({requestKey}), options);
   t.after(async () => {
     receive(null);
     await done;
@@ -74,4 +74,28 @@ test("a late first fragment does not extend the deadline started by a later fram
   await f.send(5);
   assert.ok(f.events.slice(1, -2).every(event => event.requestKey === true));
   assert.deepEqual(f.events.slice(-2), [{id: 4, key: true}, {id: 5, key: false}]);
+});
+
+test("repair assembles a delta completed just before the 200 ms gap deadline", async (t) => {
+  const f = fixture(t, {repair: true});
+  await f.send(1, {key: true});
+  await f.send(2, {count: 2});
+  await f.send(3);
+  await f.advance(199);
+  assert.deepEqual(f.events, [{id: 1, key: true}]);
+  await f.send(2, {count: 2, index: 1});
+  assert.deepEqual(f.events, [{id: 1, key: true}, {id: 2, key: false}, {id: 3, key: false}]);
+});
+
+test("repair stops waiting for an incomplete IDR at 200 ms even after a duplicate", async (t) => {
+  const f = fixture(t, {repair: true});
+  await f.send(1, {key: true, count: 2});
+  await f.advance(150);
+  await f.send(1, {key: true, count: 2});
+  await f.advance(49);
+  assert.deepEqual(f.events, []);
+  await f.advance(1);
+  await f.send(1, {key: true, count: 2, index: 1});
+  await f.send(2, {key: true});
+  assert.deepEqual(f.events, [{requestKey: true}, {id: 2, key: true}]);
 });

@@ -120,6 +120,7 @@ fn reader(source: &MediaDatagrams) -> Reader {
         id: 1,
         part: 0,
         need_key: source.video,
+        retries: Default::default(),
     }
 }
 fn take(reader: &mut Reader, now: Instant) -> datagram::Datagram {
@@ -236,7 +237,7 @@ fn newest_key_sheds_older_gops_and_reader_clones_are_independent() {
     let mut fast = slow.clone_source();
     push(&source, now, 2, false, 20);
     push(&source, now, 3, true, 2000);
-    let a = fast.poll_datagram(&kio::Waiter::noop(), 1000);
+    let a = fast.poll_datagram(&kio::Waiter::noop(), 1000, None);
     let Poll::Ready(Ok(Some(a))) = a else {
         panic!("no key")
     };
@@ -324,7 +325,7 @@ fn audio_arrival_age_and_path_budget_are_enforced() {
     let mut consumer = reader(&source);
     push(&source, Instant::now(), 2, false, 1000);
     assert!(matches!(
-        consumer.poll_datagram(&kio::Waiter::noop(), 999),
+        consumer.poll_datagram(&kio::Waiter::noop(), 999, None),
         Poll::Ready(Err(_))
     ));
 }
@@ -344,10 +345,10 @@ async fn producer_wakes_live_readers_and_finish_cancels_pending_data() -> Result
     let mut live = source.subscribe();
     let wakes = Arc::new(Wakes::default());
     let waiter = kio::Waiter::new(Waker::from(wakes.clone()));
-    assert!(live.poll_datagram(&waiter, 1000).is_pending()); // No old replay.
+    assert!(live.poll_datagram(&waiter, 1000, None).is_pending()); // No old replay.
     push(&source, Instant::now(), 2, true, 20);
     assert!(wakes.0.load(Ordering::Relaxed) > 0);
-    let Poll::Ready(Ok(Some(packet))) = live.poll_datagram(&waiter, 1000) else {
+    let Poll::Ready(Ok(Some(packet))) = live.poll_datagram(&waiter, 1000, None) else {
         panic!("not woken")
     };
     assert_eq!(id(&packet), 2);
@@ -371,7 +372,98 @@ fn video_rejects_small_path_budget_without_emitting_malformed_fragments() {
     let mut consumer = reader(&source);
     push(&source, Instant::now(), 1, true, 2000);
     assert!(matches!(
-        consumer.poll_datagram(&kio::Waiter::noop(), 999),
+        consumer.poll_datagram(&kio::Waiter::noop(), 999, None),
         Poll::Ready(Err(_))
     ));
+}
+
+#[test]
+fn repair_is_byte_identical_per_fragment_and_has_two_independent_limits() {
+    let video = MediaDatagrams::configured(true, true);
+    let mut reader = reader(&video);
+    for key in [true, false] {
+        push(&video, Instant::now(), if key { 1 } else { 2 }, key, 2000);
+        let born = video.state.read().frames.back().unwrap().admitted;
+        let a = take(&mut reader, born);
+        let b = take(&mut reader, born);
+        assert!(
+            reader
+                .repair_at(b.timestamp.value() + 1, 1000, born)
+                .is_none(),
+            "unsent fragment"
+        );
+        assert!(
+            reader.repair_at(a.timestamp.value(), 999, born).is_none(),
+            "small paths do not spend a retry"
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                reader.repair_at(a.timestamp.value(), 1000, born).unwrap(),
+                a
+            );
+        }
+        assert!(reader.repair_at(a.timestamp.value(), 1000, born).is_none());
+        assert_eq!(
+            reader
+                .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(199))
+                .unwrap(),
+            b
+        );
+        assert!(
+            reader
+                .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(200))
+                .is_none()
+        );
+        assert_eq!(
+            take(&mut reader, born).timestamp.value(),
+            b.timestamp.value() + 1
+        );
+    }
+}
+
+#[test]
+fn a_new_gop_or_clear_invalidates_repairs_before_the_next_fresh_poll() {
+    let video = MediaDatagrams::configured(true, true);
+    let mut r = reader(&video);
+    push(&video, Instant::now(), 1, true, 20);
+    let old = take(&mut r, Instant::now()).timestamp.value();
+    push(&video, Instant::now(), 2, true, 20);
+    assert!(r.repair_at(old, 1000, Instant::now()).is_none());
+    let current = take(&mut r, Instant::now()).timestamp.value();
+    video.clear();
+    assert!(r.repair_at(current, 1000, Instant::now()).is_none());
+    assert!(MediaDatagrams::new(true).options.repair.is_none());
+    let audio = MediaDatagrams::configured(false, true);
+    assert!(audio.options.repair.is_none());
+    assert!(audio.options.fresh_rank > video.options.repair.unwrap().rank);
+}
+
+#[test]
+fn rebuilding_one_fragment_uses_the_same_memory_for_large_and_small_frames() {
+    let mut measurements = Vec::new();
+    for (variant, size) in [("control", 2 * FRAGMENT_DATA), ("stress", 256 * 1024)] {
+        let source = MediaDatagrams::configured(true, true);
+        let mut reader = reader(&source);
+        push(&source, Instant::now(), 1, true, size);
+        let now = source.state.read().frames.back().unwrap().admitted;
+        let (fresh, a) = measure(|| take(&mut reader, now));
+        let (repair, b) = measure(|| {
+            reader
+                .repair_at(fresh.timestamp.value(), 1000, now)
+                .unwrap()
+        });
+        assert_eq!(fresh, repair);
+        assert_eq!(reader.retries.len(), 1);
+        assert!(a <= 1100 && b < 1600);
+        measurements.push((a, b));
+        for (id, value) in [("allocation-16", b), ("allocation-17", a)] {
+            println!(
+                "UT_ALLOCATION {}",
+                serde_json::json!({"id":id,"variant":variant,
+                "test":"media_datagrams::tests::rebuilding_one_fragment_uses_the_same_memory_for_large_and_small_frames",
+                "demand":1,"sizing":size,"metric":"bytes","observed":value,"status":"completed"})
+            );
+        }
+    }
+    assert_eq!(measurements[0], measurements[1]);
 }

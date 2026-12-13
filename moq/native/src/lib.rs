@@ -164,6 +164,15 @@ pub struct Publication {
 
 impl Publication {
     pub fn new(namespace: &str, control: Option<ControlCatalog>, audio: bool) -> Result<Self> {
+        Self::with_repair(namespace, control, audio, false)
+    }
+
+    pub(crate) fn with_repair(
+        namespace: &str,
+        control: Option<ControlCatalog>,
+        audio: bool,
+        repair: bool,
+    ) -> Result<Self> {
         let mut options = origin::Config::default();
         // The SDK shares one pool across tracks. Idle reclamation must not
         // remove a result before the ordered reader gets a chance to FETCH it.
@@ -249,14 +258,14 @@ impl Publication {
         let mut audio_datagrams = (direct && audio.is_some())
             .then(|| live_datagrams(AUDIO_DATAGRAM))
             .transpose()?;
-        let datagram_video = media_datagrams::MediaDatagrams::new(true);
+        let datagram_video = media_datagrams::MediaDatagrams::configured(true, direct && repair);
         let datagram_audio = media_datagrams::MediaDatagrams::new(false);
         // Install before the origin is exposed: existing consumers cannot change source.
         if let Some(track) = video_datagrams.as_mut() {
-            track.set_source(Arc::new(datagram_video.clone()))?;
+            track.set_scheduled_source(Arc::new(datagram_video.clone()), datagram_video.options)?;
         }
         if let Some(track) = audio_datagrams.as_mut() {
-            track.set_source(Arc::new(datagram_audio.clone()))?;
+            track.set_scheduled_source(Arc::new(datagram_audio.clone()), datagram_audio.options)?;
         }
         let mut publication = Self {
             _route: route,

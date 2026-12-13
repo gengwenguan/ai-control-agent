@@ -50,6 +50,8 @@
     moqMediaRow: document.querySelector("#moqMediaRow"),
     moqMediaTransport: document.querySelector("#moqMediaTransport"),
     moqMediaStatus: document.querySelector("#moqMediaStatus"),
+    moqRepairRow: document.querySelector("#moqRepairRow"),
+    moqRepair: document.querySelector("#moqRepair"),
     videoStatus: document.querySelector("#videoStatus"),
     audioToggle: document.querySelector("#audioToggle"),
     audioStatus: document.querySelector("#audioStatus"),
@@ -105,6 +107,7 @@
     videoAvailable: false,
     moq: null,
     moqMediaPreference: loadMoqMediaTransport(),
+    moqRepair: false,
     audioAvailable: false,
     audioReason: "",
     audioError: "",
@@ -565,6 +568,9 @@
     elements.moqMediaTransport.disabled = state.layoutBusy || state.unlockBusy || Boolean(switchingMedia) ||
       (state.screenMode === "moq" && !state.video?.mediaTransport);
     elements.moqMediaTransport.value = switchingMedia || state.moqMediaPreference;
+    elements.moqRepairRow.hidden = state.moq?.videoDatagramRepair !== true || state.moqMediaPreference !== "datagram";
+    elements.moqRepair.disabled = elements.moqMediaTransport.disabled;
+    elements.moqRepair.checked = state.moqRepair;
     elements.moqMediaStatus.textContent = state.screenMode === "moq"
       ? switchingMedia ? "正在切换，等待新画面…" : (state.video?.mediaTransport ? `当前使用 ${moqMedia}` : moqMedia)
       : "当前使用 WSS 视频；此设置在切换到 MoQ 时生效。";
@@ -2347,6 +2353,7 @@
         throw error;
       }
       video.moqStage = "webtransport";
+      if (endpoint.videoDatagramRepair === true && state.moqRepair) url.searchParams.set("videoRepair", "1");
       session = await connectScreen({url, namespace: endpoint.namespace, instanceId, ticket, signal: dial.signal,
         mediaTransport: endpoint.mediaDatagrams === true ? state.moqMediaPreference : "stream",
         allowMediaSwitch: endpoint.mediaDatagrams === true,
@@ -2889,6 +2896,15 @@
       // Older APKs only accept one media subscription per session.
       void changeLayout(() => { save(); setScreenMode("moq"); });
     }
+  });
+
+  elements.moqRepair.addEventListener("change", () => {
+    const enabled = elements.moqRepair.checked;
+    elements.moqRepair.checked = state.moqRepair;
+    void changeLayout(() => {
+      state.moqRepair = enabled;
+      if (state.screenMode === "moq") setScreenMode("moq");
+    });
   });
 
   resizeViewport();

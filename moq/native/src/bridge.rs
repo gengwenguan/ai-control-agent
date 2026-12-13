@@ -379,7 +379,10 @@ async fn peer(
 ) -> Result<(CloseReason, String, VideoProgress)> {
     let namespace = format!("ai-control/{instance}/screen");
     let commands_namespace = format!("ai-control/{instance}/control/{id}");
-    let mut publication = Publication::new(
+    let repair = request
+        .query()
+        .is_some_and(|query| query.split('&').any(|item| item == "videoRepair=1"));
+    let mut publication = Publication::with_repair(
         &namespace,
         Some(ControlCatalog {
             control_session_id: id.into(),
@@ -395,6 +398,7 @@ async fn peer(
             video_clock: None,
         }),
         audio,
+        repair,
     )?;
     let mut results = publication.results.take().context("no results track")?;
     let incoming = moq_tokio::origin::spawn();

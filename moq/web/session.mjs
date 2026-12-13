@@ -89,6 +89,7 @@ export async function connectScreen(options) {
   try {
     const catalog = await stream.readCatalog();
     const datagrams = options.mediaTransport === "datagram";
+    const videoRepair = new URL(options.url).search.slice(1).split("&").includes("videoRepair=1");
     const hasTrack = (name, format, codec) => catalog.tracks.some((track) =>
       track.name === name && track.packaging === format && (!codec || track.codec === codec));
     if (datagrams && !hasTrack("video-datagram", "ai-control.screen.fragments.v1")) {
@@ -355,7 +356,7 @@ export async function connectScreen(options) {
         const readers = [];
         if (videoStream) readers.push(readVideoStream(videoStream, take("stream"), onLoss("stream")));
         if (videoDatagrams) readers.push(
-          readVideoDatagrams(videoDatagrams, take("datagram"), onLoss("datagram")).then(() => {
+          readVideoDatagrams(videoDatagrams, take("datagram"), onLoss("datagram"), {repair: videoRepair}).then(() => {
             throw new Error("MoQ 视频 Datagram 轨已关闭");
           }),
         );

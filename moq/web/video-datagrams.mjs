@@ -3,6 +3,7 @@ const PAYLOAD = 1000 - HEADER;
 const MAX_FRAME = 256 * 1024;
 const MAX_FRAMES = 6;
 const REASSEMBLY_MS = 100;
+const REPAIR_REASSEMBLY_MS = 200;
 
 // A packed frame is the same AU envelope the stream path feeds to WebCodecs.
 // Bound both sequence distance and residence time to avoid waiting for old media.
@@ -12,6 +13,10 @@ class Reassembly {
   next = 0;
   retired = 0;
   gapDeadline = Infinity;
+
+  constructor(windowMs) {
+    this.windowMs = windowMs;
+  }
 
   push(packet, now) {
     const bytes = packet.payload;
@@ -43,7 +48,7 @@ class Reassembly {
     frame.remaining--;
     // A later frame already shows there is a gap. Waiting starts then,
     // even if the first fragment of the expected frame arrives much later.
-    if (this.next) this.gapDeadline = Math.min(this.gapDeadline, now + REASSEMBLY_MS);
+    if (this.next) this.gapDeadline = Math.min(this.gapDeadline, now + this.windowMs);
   }
 
   take(now) {
@@ -62,7 +67,7 @@ class Reassembly {
     let key, deadline = Infinity;
     for (const frame of this.frames.values()) {
       if (frame.expired) continue;
-      if (now >= frame.at + REASSEMBLY_MS) {
+      if (now >= frame.at + this.windowMs) {
         // Keep a tombstone inside the sequence window so late fragments
         // cannot start a new assembly deadline for this frame.
         frame.expired = true;
@@ -72,7 +77,7 @@ class Reassembly {
       } else if (frame.key && !frame.remaining) {
         if (!key || frame.id > key.id) key = frame;
       } else {
-        deadline = Math.min(deadline, frame.at + REASSEMBLY_MS);
+        deadline = Math.min(deadline, frame.at + this.windowMs);
       }
     }
     // A complete IDR can replace the missing frames without requesting
@@ -85,7 +90,7 @@ class Reassembly {
     this.gapDeadline = Infinity;
     for (const [id, buffered] of this.frames) {
       if (id <= frame.id) this.frames.delete(id);
-      else this.gapDeadline = Math.min(this.gapDeadline, buffered.at + REASSEMBLY_MS);
+      else this.gapDeadline = Math.min(this.gapDeadline, buffered.at + this.windowMs);
     }
     this.retired = frame.id;
     this.next = frame.id + 1;
@@ -99,8 +104,8 @@ class Reassembly {
   }
 }
 
-export async function readVideoDatagrams(track, accept, lost) {
-  const reassembly = new Reassembly();
+export async function readVideoDatagrams(track, accept, lost, {repair = false} = {}) {
+  const reassembly = new Reassembly(repair ? REPAIR_REASSEMBLY_MS : REASSEMBLY_MS);
   const timeout = Symbol();
   let pending;
   try {

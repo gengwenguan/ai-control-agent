@@ -1,6 +1,6 @@
 --- a/src/connection/datagram.rs
 +++ b/src/connection/datagram.rs
-@@ -17,6 +17,29 @@
+@@ -17,6 +17,52 @@
  	transport_parameters::TransportParameters,
  };
  
@@ -20,6 +20,29 @@
 +	fn next_datagram(&mut self, max_size: usize) -> Option<Bytes>;
 +}
 +
++/// A source competing with other scheduled datagram sources on this connection.
++pub trait ScheduledSource: Send + Sync + 'static {
++	/// A hint asks for those original bytes only. Refusing it does not idle new data.
++	fn next_datagram(&mut self, max_size: usize, repair_hint: Option<u64>) -> Option<Outgoing>;
++}
++
++/// One unreliable payload. Its optional stable, source-local ID never goes on the wire.
++pub struct Outgoing {
++	/// Use the original ID for every attempt; never reuse it for new data.
++	pub id: Option<u64>,
++	/// The encoded DATAGRAM payload.
++	pub payload: Bytes,
++}
++
++/// Higher ranks win; equally ranked sources share service by bytes.
++#[derive(Clone, Copy, Debug)]
++pub struct SourceOptions {
++	/// Rank of new payloads.
++	pub fresh_rank: u8,
++	/// Rank of repairs, or `None` to bypass feedback tracking.
++	pub repair_rank: Option<u8>,
++}
++
 +/// A source registration, scoped to the connection that created it.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 +pub struct SourceId {
@@ -30,10 +53,24 @@
  /// API to control datagram traffic
  pub struct Datagrams<'a> {
  	pub(super) config: &'a transport::Config,
-@@ -30,6 +53,28 @@
+@@ -30,6 +76,42 @@
  }
  
  impl Datagrams<'_> {
++	/// Register one independently cancellable source in the connection's shared media group.
++	/// Non-media send groups and ungrouped control frames retain their original ordering.
++	pub fn add_scheduled_source(
++		&mut self,
++		source: Box<dyn ScheduledSource>,
++		options: SourceOptions,
++	) -> Result<SourceId, Error> {
++		if self.streams.waits.lost().is_some() {
++			return Err(Error::ConnectionLost);
++		}
++		let max = self.max_size().ok_or(Error::Unsupported)?;
++		Ok(self.streams.add_scheduled_source(source, options, max))
++	}
++
 +	/// Register an initially ready source with the same scheduling as [`Self::send`].
 +	/// The caller must remove the registration when its subscription ends.
 +	pub fn add_source(&mut self, source: Box<dyn Source>, options: send::Options<'_>) -> Result<SourceId, Error> {
@@ -59,7 +96,7 @@
  	/// Queue an unreliable datagram, scheduled by `options`
  	///
  	/// The datagram is scheduled like one of its group's streams at its priority: it waits
-@@ -75,6 +120,7 @@
+@@ -75,6 +157,7 @@
  			return;
  		};
  		self.streams.drop_oversized_datagrams(max_datagram_size);
@@ -69,7 +106,42 @@
  	/// Compute the maximum size of datagrams that may be passed to [`send`](Self::send)
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
-@@ -4551,6 +4551,7 @@
+@@ -2037,6 +2037,9 @@
+ 		let mut newly_acked = ArrayRangeSet::new();
+ 		for range in ack.iter() {
+ 			self.packet_number_filter.check_ack(space, range.clone())?;
++			if space == SpaceId::Data {
++				self.streams.media_ack(range.clone());
++			}
+ 			for (pn, _) in self.spaces[space].sent_packets.range(range) {
+ 				newly_acked.insert_one(pn);
+ 			}
+@@ -2495,6 +2498,9 @@
+ 			trace!("packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
+ 
+ 			for &packet in &lost_packets {
++				if pn_space == SpaceId::Data {
++					self.streams.media_lost(packet, now);
++				}
+ 				let info = self.spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
+ 				// A packet from another path carries another controller's state. While the path
+ 				// validates, its controller hears no loss, as it hears no ACK (see
+@@ -4434,11 +4440,13 @@
+ 
+ 		// STREAM and DATAGRAM, interleaved in schedule order
+ 		if space_id == SpaceId::Data {
+-			let datagrams = self.streams.write_frames(
++			let datagrams = self.streams.write_packet_frames(
+ 				buf,
+ 				pre_payload_len..max_size,
+ 				self.config.send_fairness,
+ 				&mut sent.stream_frames,
++				now,
++				&mut sent.media_tags,
+ 			);
+ 			sent.non_retransmits |= datagrams > 0;
+ 			// Only a packet with nothing new to send probes, so its STREAM frames are all
+@@ -4551,6 +4559,7 @@
  
  	fn close_common(&mut self) {
  		trace!("connection closed");
@@ -77,6 +149,26 @@
  		for &timer in &Timer::VALUES {
  			self.timers.stop(timer);
  		}
+@@ -5314,6 +5323,7 @@
+ 
+ #[derive(Default)]
+ struct SentFrames {
++	media_tags: Vec<streams::media::Tag>,
+ 	retransmits: ThinRetransmits,
+ 	largest_acked: Option<u64>,
+ 	stream_frames: StreamMetaVec,
+--- a/src/connection/packet_builder.rs
++++ b/src/connection/packet_builder.rs
+@@ -226,6 +226,9 @@
+ 		};
+ 
+ 		conn.path.sent(exact_number, packet, &mut conn.spaces[space_id]);
++		if !sent.media_tags.is_empty() {
++			conn.streams.media_sent(exact_number, now, sent.media_tags);
++		}
+ 		conn.stats.path.sent_packets += 1;
+ 		if size != 0 {
+ 			if ack_eliciting {
 --- a/src/connection/route.rs
 +++ b/src/connection/route.rs
 @@ -59,7 +59,9 @@
@@ -90,9 +182,373 @@
  		assert!(size_of::<PathData>() <= 568);
  		assert!(size_of::<SentPacket>() <= 128);
  		assert!(size_of::<ConnectionMeta>() <= 168);
+--- /dev/null
++++ b/src/connection/streams/media.rs
+@@ -0,0 +1,361 @@
++//! One outer send-group slot. Inside it only ready media compete, by rank and
++//! bytes served at that rank. The QUIC recovery engine remains the sole loss detector.
++use super::schedule::Slot;
++use crate::{
++	Duration, Instant,
++	datagram::{Outgoing, ScheduledSource, SourceOptions},
++	frame,
++};
++use std::{
++	cmp::Reverse,
++	collections::{BTreeMap, VecDeque},
++	ops::RangeInclusive,
++};
++
++pub(super) const SLOT: u64 = u64::MAX;
++const MAX_PACKETS: usize = 1024;
++const MAX_TAGS: usize = 64;
++const MAX_HINTS: usize = 64;
++const HISTORY: Duration = Duration::from_secs(1);
++const DENOMINATOR: usize = 4;
++type Key = (u64, u64); // source registration, stable local fragment ID
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Tag {
++	source: u64,
++	id: u64,
++	size: usize, // including QUIC DATAGRAM framing
++	repair: bool,
++}
++
++struct Entry {
++	source: Box<dyn ScheduledSource>,
++	options: SourceOptions,
++	ready: bool,
++	cached: Option<Outgoing>,
++	hints: VecDeque<(u64, usize)>,
++	service: [u64; 2],
++}
++
++pub(super) struct Media {
++	pub slot: Slot,
++	pub group: usize,
++	entries: BTreeMap<u64, Entry>,
++	floor: BTreeMap<u8, u64>,
++	packets: BTreeMap<u64, (Instant, Vec<Tag>)>,
++	latest: BTreeMap<Key, u64>,
++	credit: usize, // quarters of a byte; unrelated untracked audio does not refill it
++}
++
++pub(super) enum Turn {
++	Sent(frame::OutgoingDatagram, Option<Tag>),
++	Tail,
++	Idle,
++}
++
++impl Media {
++	pub fn new(group: usize, max: usize) -> Self {
++		Self {
++			slot: Slot::default(),
++			group,
++			entries: Default::default(),
++			floor: Default::default(),
++			packets: Default::default(),
++			latest: Default::default(),
++			credit: 4 * frame::OutgoingDatagram::frame_size(max) * DENOMINATOR,
++		}
++	}
++	pub fn add(&mut self, index: u64, source: Box<dyn ScheduledSource>, options: SourceOptions) {
++		self.entries.insert(
++			index,
++			Entry {
++				source,
++				options,
++				ready: true,
++				cached: None,
++				hints: Default::default(),
++				service: [0; 2],
++			},
++		);
++	}
++	pub fn notify(&mut self, index: u64) -> bool {
++		self.entries.get_mut(&index).is_some_and(|e| {
++			e.ready = true;
++			true
++		})
++	}
++	pub fn remove(&mut self, index: u64) -> bool {
++		if self.entries.remove(&index).is_some() {
++			self.latest.retain(|&(source, _), _| source != index);
++			self.packets.retain(|_, (_, tags)| {
++				tags.retain(|t| t.source != index);
++				!tags.is_empty()
++			});
++		}
++		self.entries.is_empty()
++	}
++	fn forget(&mut self, key: Key) {
++		if self.latest.remove(&key).is_some()
++			&& let Some(e) = self.entries.get_mut(&key.0)
++		{
++			e.hints.retain(|&(id, _)| id != key.1);
++		}
++	}
++	fn prune(&mut self, now: Instant, limit: usize) {
++		while self
++			.packets
++			.first_key_value()
++			.is_some_and(|(_, (born, _))| self.packets.len() > limit || now.saturating_duration_since(*born) >= HISTORY)
++		{
++			let (_, (_, tags)) = self.packets.pop_first().unwrap();
++			// Forget the logical object, not just one attempt: an evicted old ACK
++			// could otherwise arrive after we scheduled another copy.
++			for t in tags {
++				self.forget((t.source, t.id));
++			}
++		}
++	}
++	pub fn sent(&mut self, pn: u64, now: Instant, mut tags: Vec<Tag>) {
++		if tags.is_empty() {
++			return;
++		}
++		self.prune(now, MAX_PACKETS - 1);
++		// Eviction can retire the original while finalizing its retry. A fresh
++		// attempt may open tracking; a retry must never reopen a retired entry.
++		tags.retain(|t| !t.repair || self.latest.contains_key(&(t.source, t.id)));
++		if tags.is_empty() {
++			return;
++		}
++		for t in &tags {
++			self.latest.insert((t.source, t.id), pn);
++		}
++		self.packets.insert(pn, (now, tags));
++	}
++	pub fn ack(&mut self, range: RangeInclusive<u64>) {
++		// Iterate only retained packets, even for a very wide peer ACK range.
++		while let Some((&pn, _)) = self.packets.range(range.clone()).next() {
++			let (_, tags) = self.packets.remove(&pn).unwrap();
++			for t in tags {
++				self.forget((t.source, t.id));
++			}
++		}
++	}
++	pub fn lost(&mut self, pn: u64, now: Instant) -> bool {
++		self.prune(now, MAX_PACKETS);
++		let Some((_, tags)) = self.packets.get(&pn) else {
++			return false;
++		};
++		let mut wake = false;
++		for &Tag {
++			source: s, id, size, ..
++		} in tags
++		{
++			if self.latest.get(&(s, id)) != Some(&pn) {
++				continue;
++			}
++			let Some(e) = self.entries.get_mut(&s) else {
++				continue;
++			};
++			if e.hints.len() < MAX_HINTS && !e.hints.iter().any(|p| p.0 == id) {
++				e.hints.push_back((id, size));
++				wake = true;
++			}
++		}
++		wake
++	}
++	pub fn take(&mut self, max: usize, room: usize, now: Instant, tags: usize) -> Turn {
++		self.prune(now, MAX_PACKETS);
++		let limit = 4 * frame::OutgoingDatagram::frame_size(max) * DENOMINATOR;
++		self.credit = self.credit.min(limit);
++		loop {
++			let mut best = None;
++			let mut tail = false;
++			for (&s, e) in &self.entries {
++				for repair in [false, true] {
++					let rank = if repair {
++						let (Some(rank), Some(&(_, size))) = (e.options.repair_rank, e.hints.front()) else {
++							continue;
++						};
++						if size <= frame::OutgoingDatagram::frame_size(max) {
++							if size > self.credit / DENOMINATOR {
++								continue;
++							}
++							if size > room || tags >= MAX_TAGS {
++								tail = true;
++								continue;
++							}
++						}
++						rank
++					} else {
++						if !e.ready {
++							continue;
++						}
++						if e.cached.as_ref().is_some_and(|p| {
++							p.payload.len() <= max && frame::OutgoingDatagram::frame_size(p.payload.len()) > room
++						}) {
++							tail = true;
++							continue;
++						}
++						e.options.fresh_rank
++					};
++					let service = e.service[usize::from(repair)].max(*self.floor.get(&rank).unwrap_or(&0));
++					let candidate = (Reverse(rank), service, s, repair);
++					if best.is_none_or(|b| candidate < b) {
++						best = Some(candidate);
++					}
++				}
++			}
++			let Some((Reverse(rank), service, s, repair)) = best else {
++				return if tail { Turn::Tail } else { Turn::Idle };
++			};
++			let e = self.entries.get_mut(&s).unwrap();
++			let hint = repair.then(|| e.hints.pop_front().unwrap());
++			let body = if let Some((id, expected)) = hint {
++				let body = e.source.next_datagram(max, Some(id));
++				let Some(body) = body.filter(|b| {
++					b.id == Some(id)
++						&& b.payload.len() <= max
++						&& frame::OutgoingDatagram::frame_size(b.payload.len()) == expected
++				}) else {
++					self.forget((s, id));
++					continue;
++				};
++				body
++			} else {
++				let data = e
++					.cached
++					.take()
++					.filter(|b| b.payload.len() <= max)
++					.or_else(|| e.source.next_datagram(max, None));
++				let Some(body) = data.filter(|b| b.payload.len() <= max) else {
++					e.ready = false;
++					continue;
++				};
++				if frame::OutgoingDatagram::frame_size(body.payload.len()) > room {
++					e.cached = Some(body);
++					continue;
++				}
++				body
++			};
++			let frame = frame::OutgoingDatagram::new(body.payload);
++			let size = frame.size();
++			e.service[usize::from(repair)] = service.saturating_add(size as u64);
++			self.floor.insert(rank, service);
++			if repair {
++				self.credit -= size * DENOMINATOR;
++			} else if e.options.repair_rank.is_some() {
++				self.credit = (self.credit + size).min(limit);
++			}
++			let tag = body
++				.id
++				.filter(|_| tags < MAX_TAGS && e.options.repair_rank.is_some())
++				.map(|id| Tag {
++					source: s,
++					id,
++					size,
++					repair,
++				});
++			return Turn::Sent(frame, tag);
++		}
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++	use bytes::Bytes;
++	struct Feed {
++		mark: u8,
++		left: usize,
++		len: usize,
++	}
++	impl ScheduledSource for Feed {
++		fn next_datagram(&mut self, _: usize, hint: Option<u64>) -> Option<Outgoing> {
++			let id = if let Some(id) = hint {
++				id
++			} else {
++				self.left = self.left.checked_sub(1)?;
++				self.left as u64
++			};
++			Some(Outgoing {
++				id: Some(id),
++				payload: Bytes::from(vec![self.mark; self.len]),
++			})
++		}
++	}
++	fn add(m: &mut Media, s: u64, rank: u8, repair: Option<u8>, n: usize, len: usize) {
++		m.add(
++			s,
++			Box::new(Feed {
++				mark: s as u8,
++				left: n,
++				len,
++			}),
++			SourceOptions {
++				fresh_rank: rank,
++				repair_rank: repair,
++			},
++		);
++	}
++	fn track(m: &mut Media, pn: u64) -> Tag {
++		let Turn::Sent(_, Some(tag)) = m.take(1200, 1200, Instant::ZERO, 0) else {
++			panic!("no tracked packet")
++		};
++		m.sent(pn, Instant::ZERO, vec![tag]);
++		tag
++	}
++	#[test]
++	fn duplicate_ids_late_ack_cancel_and_rank_competition() {
++		let mut m = Media::new(0, 1200);
++		add(&mut m, 1, 32, Some(52), 1, 70);
++		add(&mut m, 2, 31, Some(51), 1, 70);
++		let a = track(&mut m, 10);
++		let b = track(&mut m, 11);
++		assert_eq!((a.source, b.source, a.id, b.id), (1, 2, 0, 0));
++		assert!(m.lost(10, Instant::ZERO));
++		assert!(m.lost(11, Instant::ZERO));
++		add(&mut m, 3, 90, None, 1, 50);
++		add(&mut m, 4, 32, Some(52), 1, 60);
++		assert!(matches!(m.take(1200, 1200, Instant::ZERO, 0), Turn::Sent(_, None))); // untracked audio
++		let retry = track(&mut m, 12);
++		assert!(retry.repair && retry.source == a.source && retry.id == a.id);
++		assert!(m.lost(12, Instant::ZERO));
++		m.ack(10..=10); // original ACK, before the next repair turn
++		assert!(!m.lost(12, Instant::ZERO));
++		let retry = track(&mut m, 13);
++		assert!(retry.repair && retry.source == b.source && retry.id == b.id); // sub repair outranks main fresh
++		m.remove(2);
++		assert!(!m.lost(13, Instant::ZERO));
++		assert_eq!(track(&mut m, 14).source, 4);
++		assert!(matches!(m.take(1200, 1200, Instant::ZERO, 0), Turn::Idle));
++	}
++	#[test]
++	fn byte_fairness_and_connection_credit_leave_room_for_fresh() {
++		let mut m = Media::new(0, 1200);
++		for (s, len) in [(1, 100), (2, 900)] {
++			add(&mut m, s, 32, Some(52), 120, len);
++		}
++		let mut bytes = [0usize; 2];
++		for pn in 1..50 {
++			let tag = track(&mut m, pn);
++			bytes[(tag.source - 1) as usize] += tag.size;
++			assert!(bytes[0].abs_diff(bytes[1]) <= 904);
++		}
++		m.credit = 0;
++		assert!(m.lost(49, Instant::ZERO));
++		let t = track(&mut m, 50);
++		assert_eq!(m.credit, t.size); // fresh, not a retry paid with nonexistent credit
++	}
++	#[test]
++	fn feedback_expires_and_tracking_is_bounded() {
++		let mut m = Media::new(0, 1200);
++		add(&mut m, 1, 32, Some(52), MAX_PACKETS + 1, 20);
++		for pn in 0..=MAX_PACKETS as u64 {
++			track(&mut m, pn);
++		}
++		assert_eq!(m.packets.len(), MAX_PACKETS);
++		assert_eq!(m.latest.len(), MAX_PACKETS);
++		assert!(!m.lost(0, Instant::ZERO));
++		assert!(!m.lost(1, Instant::ZERO.saturating_add(HISTORY)));
++		assert!(m.latest.is_empty());
++	}
++}
 --- a/src/connection/streams/mod.rs
 +++ b/src/connection/streams/mod.rs
-@@ -2,6 +2,7 @@
+@@ -2,10 +2,12 @@
  
  use tracing::trace;
  
@@ -100,10 +556,55 @@
  use super::spaces::{Retransmits, ThinRetransmits};
  use crate::{Dir, StreamId, connection::Error, frame};
  
-@@ -146,6 +147,68 @@
+ mod lease;
++pub(crate) mod media;
+ pub mod recv;
+ use recv::{Reader, Recv};
+ 
+@@ -146,6 +148,126 @@
  }
  
  impl StreamsState {
++	pub(crate) fn add_scheduled_source(
++		&mut self,
++		source: Box<dyn crate::datagram::ScheduledSource>,
++		options: crate::datagram::SourceOptions,
++		max: usize,
++	) -> SourceId {
++		let sources = self.sources.get_or_insert_with(Default::default);
++		let index = sources.next;
++		sources.next = index.checked_add(1).expect("source IDs exhausted");
++		let media = sources.media.get_or_insert_with(|| {
++			let group = self.pending.open_group(0);
++			let mut media = Box::new(media::Media::new(group, max));
++			self.pending.source(media::SLOT, &mut media.slot, Some(group), 0);
++			media
++		});
++		media.add(index, source, options);
++		self.pending.push_source(media::SLOT, &mut media.slot, 0);
++		sources.max_size = max;
++		self.waits.wake_transmit();
++		SourceId { tag: self.tag, index }
++	}
++
++	pub(crate) fn media_sent(&mut self, pn: u64, now: crate::Instant, tags: Vec<media::Tag>) {
++		if let Some(media) = self.sources.as_mut().and_then(|s| s.media.as_mut()) {
++			media.sent(pn, now, tags);
++		}
++	}
++	pub(crate) fn media_ack(&mut self, range: std::ops::RangeInclusive<u64>) {
++		if let Some(media) = self.sources.as_mut().and_then(|s| s.media.as_mut()) {
++			media.ack(range);
++		}
++	}
++	pub(crate) fn media_lost(&mut self, pn: u64, now: crate::Instant) {
++		if let Some(media) = self.sources.as_mut().and_then(|s| s.media.as_mut())
++			&& media.lost(pn, now)
++		{
++			self.pending.push_source(media::SLOT, &mut media.slot, 0);
++			self.waits.wake_transmit();
++		}
++	}
 +	pub(crate) fn add_datagram_source(
 +		&mut self,
 +		source: Box<dyn Source>,
@@ -132,6 +633,13 @@
 +		if self.waits.lost().is_some() {
 +			return;
 +		}
++		if let Some(media) = self.sources.as_mut().and_then(|s| s.media.as_mut())
++			&& media.notify(id.index)
++		{
++			self.pending.push_source(media::SLOT, &mut media.slot, 0);
++			self.waits.wake_transmit();
++			return;
++		}
 +		if let Some(source) = self
 +			.sources
 +			.as_mut()
@@ -144,6 +652,13 @@
 +
 +	pub(crate) fn remove_datagram_source(&mut self, id: SourceId) {
 +		assert_eq!(id.tag, self.tag, "source used on another connection");
++		if let Some(sources) = self.sources.as_mut()
++			&& sources.media.as_mut().is_some_and(|m| m.remove(id.index))
++		{
++			let mut media = sources.media.take().unwrap();
++			self.pending.leave(&mut media.slot);
++			self.pending.close_group(media.group);
++		}
 +		if let Some(mut source) = self
 +			.sources
 +			.as_mut()
@@ -155,6 +670,10 @@
 +
 +	pub(crate) fn clear_datagram_sources(&mut self) {
 +		if let Some(sources) = self.sources.take() {
++			if let Some(mut media) = sources.media {
++				self.pending.leave(&mut media.slot);
++				self.pending.close_group(media.group);
++			}
 +			for (_, mut source) in sources.entries {
 +				self.pending.leave(&mut source.slot);
 +			}
@@ -169,7 +688,7 @@
  	/// Queue a datagram scheduled by `options`, within `budget` bytes of queued datagrams.
  	///
  	/// Returns whether it stayed queued rather than being evicted itself.
-@@ -186,6 +249,23 @@
+@@ -186,6 +308,24 @@
  	}
  }
  
@@ -182,6 +701,7 @@
 +
 +#[derive(Default)]
 +struct Sources {
++	media: Option<Box<media::Media>>,
 +	entries: rustc_hash::FxHashMap<u64, SourceState>,
 +	next: u64,
 +	max_size: usize,
@@ -460,19 +980,55 @@
  			waits: Waits::default(),
  			connection_blocked: IndexSet::default(),
  			max_data: 0,
-@@ -1005,12 +1008,45 @@
+@@ -1003,14 +1006,81 @@
+ 		fair: bool,
+ 		written: &mut StreamMetaVec,
  	) -> u64 {
++		self.write_packet_frames(buf, payload, fair, written, Instant::ZERO, &mut Vec::new())
++	}
++
++	pub(crate) fn write_packet_frames(
++		&mut self,
++		buf: &mut impl FrameBuf,
++		payload: Range<usize>,
++		fair: bool,
++		written: &mut StreamMetaVec,
++		now: Instant,
++		tags: &mut Vec<super::media::Tag>,
++	) -> u64 {
  		let max_buf_size = payload.end;
  		let mut datagrams = 0;
 +		// A source that cannot fit this packet yields to streams/control. Restore its
 +		// place only after the loop, so it cannot spin on this packet.
 +		let mut deferred_sources = Vec::new();
++		let mut media_deferred = false;
  		while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
  			// Pop the next frame to send. A stream leaves the schedule once it has nothing
  			// left to send, so a reset one stays only for data below its Reliable Size.
  			let id = match self.pending.pop() {
  				None => break,
  				Some(Next::Stream(id)) => id,
++				Some(Next::Source(super::media::SLOT)) => {
++					use super::media::{SLOT, Turn};
++					let sources = self.sources.as_mut().unwrap();
++					let media = sources.media.as_mut().unwrap();
++					match media.take(sources.max_size, max_buf_size - buf.len(), now, tags.len()) {
++						Turn::Sent(frame, tag) => {
++							let size = frame.size();
++							frame.encode(buf);
++							if let Some(tag) = tag {
++								tags.push(tag);
++							}
++							self.pending.sent_source(SLOT, &mut media.slot, size, Some(0));
++							datagrams += 1;
++						}
++						other => {
++							self.pending.sent_source(SLOT, &mut media.slot, 0, None);
++							media_deferred = matches!(other, Turn::Tail);
++						}
++					}
++					continue;
++				}
 +				Some(Next::Source(index)) => {
 +					let sources = self.sources.as_mut().expect("source registry exists");
 +					let max_size = sources.max_size;
@@ -506,10 +1062,14 @@
  				Some(Next::Datagram(group)) => {
  					let (_, frame) = self.pending.datagram(group);
  					if buf.len() + frame > max_buf_size {
-@@ -1065,6 +1101,10 @@
+@@ -1065,6 +1135,14 @@
  		}
  
  		self.pending.restore();
++		if media_deferred {
++			let media = self.sources.as_mut().unwrap().media.as_mut().unwrap();
++			self.pending.push_source(super::media::SLOT, &mut media.slot, 0);
++		}
 +		for index in deferred_sources {
 +			let source = self.sources.as_mut().unwrap().entries.get_mut(&index).unwrap();
 +			self.pending.push_source(index, &mut source.slot, source.priority);
@@ -524,13 +1084,13 @@
  /// Why [`connection::Datagrams`] could not send a datagram
  pub mod datagram {
 -	pub use crate::connection::datagram::Error;
-+	pub use crate::connection::datagram::{Error, Source, SourceId};
++	pub use crate::connection::datagram::{Error, Outgoing, ScheduledSource, Source, SourceId, SourceOptions};
  }
  
  pub mod stream;
 --- /dev/null
 +++ b/src/tests/datagram_source.rs
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,301 @@
 +use super::*;
 +use std::collections::VecDeque;
 +
@@ -593,6 +1153,66 @@
 +		calls: Default::default(),
 +		dropped: Default::default(),
 +	}
++}
++
++#[test]
++fn one_lost_udp_packet_repairs_two_independent_sources_with_the_same_id() {
++	struct One {
++		byte: u8,
++		sent: bool,
++		hints: Arc<Mutex<Vec<(u8, u64)>>>,
++	}
++	impl datagram::ScheduledSource for One {
++		fn next_datagram(&mut self, _: usize, hint: Option<u64>) -> Option<datagram::Outgoing> {
++			if let Some(id) = hint {
++				self.hints.lock().unwrap().push((self.byte, id));
++			} else if std::mem::replace(&mut self.sent, true) {
++				return None;
++			}
++			Some(datagram::Outgoing {
++				id: Some(7),
++				payload: Bytes::from(vec![self.byte; 80]),
++			})
++		}
++	}
++	let mut pair = Pair::default();
++	pair.latency = Duration::from_millis(10);
++	let (c, s) = pair.connect_with(client_config_with_deterministic_pns());
++	pair.drive();
++	let hints = Arc::new(Mutex::new(Vec::new()));
++	for byte in [1, 2] {
++		pair.client_datagrams(c)
++			.add_scheduled_source(
++				Box::new(One {
++					byte,
++					sent: false,
++					hints: hints.clone(),
++				}),
++				datagram::SourceOptions {
++					fresh_rank: 32,
++					repair_rank: Some(52),
++				},
++			)
++			.unwrap();
++	}
++	pair.drive_client();
++	assert_eq!(pair.server.inbound.len(), 1);
++	pair.server.inbound.pop_front(); // discard encrypted UDP before the peer can ACK it
++	for _ in 0..5 {
++		pair.client_conn_mut(c).ping();
++		pair.drive_client();
++		pair.time = pair.time.saturating_add(Duration::from_millis(1));
++	}
++	pair.drive();
++	let mut hints = hints.lock().unwrap().clone();
++	hints.sort();
++	assert_eq!(hints, [(1, 7), (2, 7)]);
++	let mut received = Vec::new();
++	while let Some(p) = pair.server_datagrams(s).recv() {
++		received.push(p);
++	}
++	received.sort();
++	assert_eq!(received, [Bytes::from(vec![1; 80]), Bytes::from(vec![2; 80])]);
 +}
 +
 +#[test]

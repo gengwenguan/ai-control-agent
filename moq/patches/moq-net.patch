@@ -148,7 +148,7 @@
  			version,
 --- a/src/model/datagram.rs
 +++ b/src/model/datagram.rs
-@@ -43,6 +43,31 @@
+@@ -43,6 +43,58 @@
  
  use crate::{Error, Result, Timescale, Timestamp, broadcast, stats};
  
@@ -165,7 +165,14 @@
 +pub trait Source: Send + Sync + 'static {
 +	/// Produce at most one datagram within the supplied payload budget.
 +	/// `Ready(Ok(None))` and errors permanently end this reader.
-+	fn poll_datagram(&mut self, waiter: &kio::Waiter, max_size: usize) -> Poll<Result<Option<Datagram>>>;
++	/// With a repair hint, return the original object or `Ready(Ok(None))` to decline
++	/// without ending or advancing the fresh reader.
++	fn poll_datagram(
++		&mut self,
++		waiter: &kio::Waiter,
++		max_size: usize,
++		repair_hint: Option<u64>,
++	) -> Poll<Result<Option<Datagram>>>;
 +
 +	/// Copy this reader's position, independently of its future progress.
 +	fn clone_source(&self) -> Box<dyn Source>;
@@ -177,18 +184,39 @@
 +	fn subscribe(&self) -> Box<dyn Source>;
 +}
 +
++/// Native connection-local scheduling policy for a pull source.
++#[derive(Clone, Copy, Debug)]
++pub struct SourceOptions {
++	/// Higher ranks are served first.
++	pub fresh_rank: u8,
++	/// None disables tracking for this source.
++	pub repair: Option<RepairOptions>,
++}
++
++/// Per-fragment limits enforced by the source that owns the original bytes.
++#[derive(Clone, Copy, Debug)]
++pub struct RepairOptions {
++	/// Priority of a repair relative to all fresh and repair candidates.
++	pub rank: u8,
++	/// Maximum retries, excluding the original.
++	pub max_retries: std::num::NonZeroU8,
++	/// Lifetime since original cache admission; retries never refresh it.
++	pub max_age: std::time::Duration,
++}
++
  /// Hard ceiling on a datagram payload, matching the QUIC DATAGRAM frame limit.
  ///
  /// This only bounds buffering; the real limit is per hop. Each session drops a datagram whose
-@@ -152,6 +177,7 @@
+@@ -152,6 +204,8 @@
  struct State {
  	// `None` while a request waits for a handler to accept it.
  	info: Option<Info>,
 +	source: Option<Arc<dyn SourceFactory>>,
++	schedule: Option<SourceOptions>,
  	buffer: VecDeque<Stored>,
  	// The payload bytes `buffer` holds.
  	bytes: usize,
-@@ -331,6 +357,21 @@
+@@ -331,6 +385,31 @@
  		self.push(datagram, None)
  	}
  
@@ -198,19 +226,29 @@
 +	/// `finish` terminates it immediately. To drain application-owned data first,
 +	/// let each source return `Ready(Ok(None))` when it has drained.
 +	pub fn set_source(&mut self, source: Arc<dyn SourceFactory>) -> Result<()> {
++		self.install_source(source, None)
++	}
++
++	/// Bind one reader factory and its policy before the first subscription.
++	pub fn set_scheduled_source(&mut self, source: Arc<dyn SourceFactory>, options: SourceOptions) -> Result<()> {
++		self.install_source(source, Some(options))
++	}
++
++	fn install_source(&mut self, source: Arc<dyn SourceFactory>, schedule: Option<SourceOptions>) -> Result<()> {
 +		let mut state = self.state.lock();
 +		state.closed()?;
 +		if state.source.is_some() || state.offset != 0 || !state.buffer.is_empty() || !state.priorities.is_empty() {
 +			return Err(Error::Stream(crate::StreamError::NotSupported));
 +		}
 +		state.source = Some(source);
++		state.schedule = schedule;
 +		Ok(())
 +	}
 +
  	/// [`Self::write`] a datagram a legacy hop delivered under `wire`, so a hop to the same
  	/// kind of peer can send that key again.
  	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-@@ -344,6 +385,9 @@
+@@ -344,6 +423,9 @@
  		}
  		let mut state = self.state.lock();
  		state.closed()?;
@@ -220,7 +258,7 @@
  		datagram.timestamp = self.info.rescale(datagram.timestamp)?;
  		self.stats.meter().datagram(datagram.payload.len() as u64);
  		state.push(Stored { datagram, wire });
-@@ -559,6 +603,21 @@
+@@ -559,6 +641,21 @@
  	stats: stats::Scope,
  	// A wire publisher counts each datagram once the transport takes it, see [`Self::delegate`].
  	delegated: bool,
@@ -242,7 +280,7 @@
  }
  
  /// A datagram with the key a legacy hop delivered it under, if one did.
-@@ -573,6 +632,7 @@
+@@ -573,6 +670,7 @@
  		}
  		let slot = guard.priorities.insert(priority);
  		let cursor = guard.offset + guard.buffer.len() as u64;
@@ -250,7 +288,7 @@
  		drop(guard);
  		Some(Self {
  			name,
-@@ -581,6 +641,7 @@
+@@ -581,6 +679,7 @@
  			cursor,
  			stats,
  			delegated: false,
@@ -258,7 +296,7 @@
  		})
  	}
  
-@@ -597,6 +658,7 @@
+@@ -597,6 +696,7 @@
  			cursor,
  			stats: stats::Scope::default(),
  			delegated: false,
@@ -266,7 +304,7 @@
  		}
  	}
  
-@@ -647,6 +709,50 @@
+@@ -647,6 +747,50 @@
  
  	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
  	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
@@ -289,7 +327,7 @@
 +			let SourceState::Reading(source) = self.source.as_mut().unwrap() else {
 +				unreachable!();
 +			};
-+			let next = ready!(source.poll_datagram(waiter, max_size)).and_then(|next| {
++			let next = ready!(source.poll_datagram(waiter, max_size, None)).and_then(|next| {
 +				let Some(mut datagram) = next else {
 +					return Ok(None);
 +				};
@@ -317,7 +355,7 @@
  		let cursor = self.cursor;
  		let state = ready!(self.state.poll(waiter, |state| {
  			match state.end.is_some() || state.has_next(cursor) {
-@@ -669,6 +775,21 @@
+@@ -669,6 +813,21 @@
  		Poll::Ready(Ok(Some((datagram, wire))))
  	}
  
@@ -339,7 +377,7 @@
  	/// This consumer's subscriber priority.
  	pub fn priority(&self) -> i8 {
  		self.slot
-@@ -694,6 +815,7 @@
+@@ -694,6 +853,7 @@
  			cursor: self.cursor,
  			stats: self.stats.clone(),
  			delegated: false,
@@ -347,7 +385,7 @@
  		}
  	}
  
-@@ -718,6 +840,7 @@
+@@ -718,6 +878,7 @@
  			cursor: self.cursor,
  			stats: self.stats.clone(),
  			delegated: self.delegated,
@@ -413,16 +451,16 @@
 +				forward.poll(&consumer, &kio::Waiter::noop()),
 +				Poll::Ready(Err(_))
 +			));
-+			assert!(source.next_datagram(1200).is_none());
++			assert!(source.next_datagram(1200, None).is_none());
 +		} else {
 +			producer.finish();
 +			assert!(forward.poll(&consumer, &kio::Waiter::noop()).is_pending());
 +			for key in 101..=103u8 {
-+				assert_eq!(source.next_datagram(1200).unwrap(), vec![key]);
++				assert_eq!(source.next_datagram(1200, None).unwrap().payload, vec![key]);
 +				assert!(forward.poll(&consumer, &kio::Waiter::noop()).is_pending());
 +			}
 +			assert_eq!(forward.sequence_end(), 104);
-+			assert!(source.next_datagram(1200).is_none());
++			assert!(source.next_datagram(1200, None).is_none());
 +			assert!(matches!(
 +				forward.poll(&consumer, &kio::Waiter::noop()),
 +				Poll::Ready(Ok(None))
@@ -445,14 +483,14 @@
 +		.write(Datagram::new(Timestamp::unscaled(3), b"fits".as_slice()))
 +		.unwrap();
 +	for cursor in 1..=3 {
-+		assert!(source.next_datagram(80).is_none());
++		assert!(source.next_datagram(80, None).is_none());
 +		assert_eq!(source.reader.cursor, cursor);
 +		assert_eq!(wake.0.load(Ordering::Relaxed), cursor as usize);
 +		assert!(forward.poll(&consumer, &kio::Waiter::noop()).is_pending());
 +	}
-+	assert_eq!(source.next_datagram(80).unwrap(), b"fits".as_slice());
++	assert_eq!(source.next_datagram(80, None).unwrap().payload, b"fits".as_slice());
 +	assert_eq!(forward.sequence_end(), 4);
-+	assert!(source.next_datagram(80).is_none());
++	assert!(source.next_datagram(80, None).is_none());
 +}
 +
 +#[test]
@@ -471,7 +509,7 @@
 +				producer
 +					.write(Datagram::new(Timestamp::unscaled(key), bytes.clone()))
 +					.unwrap();
-+				let sent = sources[0].next_datagram(1200).unwrap();
++				let sent = sources[0].next_datagram(1200, None).unwrap().payload;
 +				assert_eq!(sent, bytes);
 +				assert_eq!(
 +					sent.as_ptr(),
@@ -485,9 +523,9 @@
 +			drop(state);
 +			for slow in &mut sources[1..] {
 +				for key in packets.saturating_sub(64)..packets {
-+					assert_eq!(slow.next_datagram(1200).unwrap(), vec![key as u8; 1000]);
++					assert_eq!(slow.next_datagram(1200, None).unwrap().payload, vec![key as u8; 1000]);
 +				}
-+				assert!(slow.next_datagram(1200).is_none());
++				assert!(slow.next_datagram(1200, None).is_none());
 +			}
 +		}
 +	}
@@ -507,7 +545,7 @@
 +	fn clone_source(&self) -> Box<dyn Source> {
 +		Box::new(self.clone())
 +	}
-+	fn poll_datagram(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<Datagram>>> {
++	fn poll_datagram(&mut self, _: &kio::Waiter, _: usize, _: Option<u64>) -> Poll<Result<Option<Datagram>>> {
 +		let call = self.polls.fetch_add(1, Ordering::Relaxed);
 +		assert_eq!(call, 0, "an ended reader must never be polled again");
 +		Poll::Ready(if self.fail { Err(Error::Dropped) } else { Ok(None) })
@@ -542,7 +580,7 @@
 +}
 --- /dev/null
 +++ b/src/model/datagram/source.rs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,225 @@
 +//! Binds one track reader to a transport source without retaining the transport.
 +
 +use std::{
@@ -697,12 +735,33 @@
 +impl<E: FnMut(Datagram, Option<u64>) -> Result<Option<Bytes>> + Send + Sync + 'static> transport::DatagramSource
 +	for Pull<E>
 +{
-+	fn next_datagram(&mut self, max_size: usize) -> Option<Bytes> {
++	fn schedule(&self) -> Option<super::SourceOptions> {
++		self.reader.state.read().schedule
++	}
++
++	fn next_datagram(&mut self, max_size: usize, repair_hint: Option<u64>) -> Option<transport::OutgoingDatagram> {
 +		if self.end.read().is_some() {
 +			return None;
 +		}
 +		let max_size = max_size.min(self.wire_limit);
 +		let budget = max_size.checked_sub(HEADER_RESERVE)?;
++		let tracked = self.schedule().is_some_and(|options| options.repair.is_some());
++		if let Some(id) = repair_hint {
++			if !tracked || self.reader.state.read().end.is_some() {
++				return None;
++			}
++			let super::SourceState::Reading(source) = self.reader.source.as_mut()? else {
++				return None;
++			};
++			let Poll::Ready(Ok(Some(object))) = source.poll_datagram(&self.waiter, budget, Some(id)) else {
++				return None;
++			};
++			if object.timestamp.value() != id || object.payload.len() > budget {
++				return None;
++			}
++			let payload = (self.encode)(object, Some(id)).ok()??;
++			return (payload.len() <= max_size).then_some(transport::OutgoingDatagram { id: Some(id), payload });
++		}
 +		let next = match self.reader.poll_recv_wire_max(&self.waiter, budget) {
 +			Poll::Pending => return None,
 +			Poll::Ready(next) => next,
@@ -720,7 +779,10 @@
 +			Ok(Some(body)) if body.len() <= max_size => {
 +				self.sequence.fetch_max(key.saturating_add(1), Ordering::Relaxed);
 +				self.stats.meter().datagram(size as u64);
-+				Some(body)
++				Some(transport::OutgoingDatagram {
++					id: tracked.then_some(key),
++					payload: body,
++				})
 +			}
 +			Ok(Some(_)) if self.reader.is_sourced() => {
 +				*self.end.lock() = Some(Err(crate::Error::Stream(crate::StreamError::FrameTooLarge)));
@@ -773,7 +835,7 @@
 +	fn clone_source(&self) -> Box<dyn Source> {
 +		Box::new(self.clone())
 +	}
-+	fn poll_datagram(&mut self, waiter: &kio::Waiter, _: usize) -> Poll<Result<Option<Datagram>>> {
++	fn poll_datagram(&mut self, waiter: &kio::Waiter, _: usize, _: Option<u64>) -> Poll<Result<Option<Datagram>>> {
 +		self.calls.fetch_add(1, Ordering::Relaxed);
 +		let state = ready!(self.value.poll(waiter, |value| {
 +			if value.as_ref().is_some_and(|v| Some(v.timestamp.value()) != self.last) {
@@ -921,7 +983,7 @@
 +}
 --- a/src/transport.rs
 +++ b/src/transport.rs
-@@ -8,6 +8,40 @@
+@@ -8,6 +8,52 @@
  //! transport in a type that checks the thread on use (`moq-uring` has one).
  
  use std::time::Duration;
@@ -933,8 +995,20 @@
 +/// `None` sleeps until the registration is notified; an oversized result is dropped
 +/// and also sleeps. No retransmission or delivery guarantee is implied.
 +pub trait DatagramSource: Send + Sync + 'static {
++	/// `None` preserves the subscription's normal send group.
++	fn schedule(&self) -> Option<crate::datagram::SourceOptions> {
++		None
++	}
 +	/// Produce one payload, using the current transport payload limit.
-+	fn next_datagram(&mut self, max_size: usize) -> Option<bytes::Bytes>;
++	fn next_datagram(&mut self, max_size: usize, repair_hint: Option<u64>) -> Option<OutgoingDatagram>;
++}
++
++/// The encoded body plus a local ID for optional loss feedback. The ID isn't encoded.
++pub struct OutgoingDatagram {
++	/// Stable within this registration, including across retransmissions.
++	pub id: Option<u64>,
++	/// Actual encoded bytes.
++	pub payload: bytes::Bytes,
 +}
 +
 +/// The transport-specific wake and cancellation registration.
@@ -962,7 +1036,7 @@
  
  #[cfg(feature = "async")]
  pub(crate) mod boxed;
-@@ -487,6 +521,19 @@
+@@ -487,6 +533,19 @@
  			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
  		) -> Result<(), Self::Error>;
  
