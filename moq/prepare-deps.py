@@ -24,7 +24,10 @@ def main():
     cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     for name, version, checksum in PACKAGES:
         patch = ROOT / "patches" / f"{name}.patch"
-        signature = hashlib.sha256(patch.read_bytes() + checksum.encode()).hexdigest()
+        patches = [patch]
+        if name == "kuic":
+            patches.append(ROOT / "patches/lazy-source-readiness.patch")
+        signature = hashlib.sha256(b"".join(p.read_bytes() for p in patches) + checksum.encode()).hexdigest()
         dest = output / name
         stamp = dest / ".prepared"
         if stamp.exists() and stamp.read_text() == signature:
@@ -50,7 +53,8 @@ def main():
                         raise RuntimeError(f"{filename}: unexpected archive entry")
                 bundle.extractall(temporary)
             prepared = Path(temporary) / f"{name}-{version}"
-            subprocess.run(["patch", "-p1", "--batch", "-i", str(patch)], cwd=prepared, check=True)
+            for patch in patches:
+                subprocess.run(["patch", "-p1", "--batch", "-i", str(patch)], cwd=prepared, check=True)
             (prepared / ".prepared").write_text(signature)
             if dest.exists():
                 shutil.rmtree(dest)

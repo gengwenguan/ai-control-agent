@@ -20,6 +20,14 @@
 修改依赖时同步更新本表。调试构建使用本机 Android debug keystore；
 对外分发的正式 APK 需要维护者自己的签名，签名文件与密码不要加入仓库。
 
+## 0.1.91 Hub 逐包媒体
+
+配合 Hub 0.6.11，房间可按需发布媒体 Datagram，复用直连的分片封装与发送调度。
+可靠和 Datagram 观看者共享编码、分别产生发送需求；其中一档退订不关闭另一档采集。
+Hub 模式暂不启用两跳补发。手机 32 项原生回归、MoQ APK 构建和 Lint 通过；
+Hub 的真实 Chromium 双跳测试确认首片不等整帧，80 KiB 帧完成组装并收到 Opus 包。
+该版本尚未部署，未完成实机弱网验证。
+
 ## 0.1.89 Hub 中继持续拖动
 
 中继 `control` Catalog 声明 `drag` 动作和 `drag-moves` 轨道。配套 Hub 通过已有
@@ -397,7 +405,9 @@ Datagram 档在 WebTransport 建连时
 回调接入后，本机 native 测试、Chromium Datagram/可靠流/延迟关键帧回归、
 MoQ APK 构建与 Lint 通过。新增资源测试中，1,966 字节和 256 KiB AU 的入队
 仅分配固定大小元数据，每次发送回调只分配 1,000 字节分片；最大 AU 重组 267 片。
-未部署实机，未据此确认 MI6/K50 弱网长期稳定性。Hub 房间仍使用可靠媒体轨道。
+未部署实机，未据此确认 MI6/K50 弱网长期稳定性。Hub 新版按需发布可靠媒体和
+Datagram 两种轨道：只有一档需求时只发一档，混合观看者同时发两档，编码共享。
+房间模式不启用直连补发；实现与边界见[Hub 分片转发](design/datagram-hub-relay.md)。
 
 原生依赖采用固定发布包加仓库补丁，维护说明见 [moq/patches/README.md](../moq/patches/README.md)。
 `moq/prepare-deps.py` 优先使用 Cargo 下载缓存，校验归档 SHA-256 后应用补丁到

@@ -36,8 +36,9 @@ headers. Application video retains the existing 1,000-byte packet / 17-byte head
 / 983-byte nonfinal fragment format. At most one packet can be held for packet-tail
 deferral after construction; packets already handed to transport cannot be revoked.
 The native relay also pulls from its bounded incoming packet ring, but that ring
-has no application GOP semantics. This application change only enables the
-phone's existing direct Datagram media path; Hub room media remains reliable.
+has no application GOP semantics. Direct and Hub room media both support
+Datagram tracks on demand. Hub upstream media uses ranked sources without repair;
+reliable viewers can remain active alongside Datagram viewers.
 
 QUIC ACK/congestion control remain active. This adds no media ACK, credit or
 periodic playback report. Empty sender queues do not prove successful decoding
@@ -50,3 +51,9 @@ tags the encoded DATAGRAM locally. QUIC loss can call that same reader with
 the fresh reader. A late ACK cancels outstanding hints. The [direct phone
 design](../../docs/design/datagram-direct-minimal.md) documents the actual call sites,
 tracking bounds, retry limits, and the opt-in browser test.
+
+`lazy-source-readiness.patch` follows `kuic.patch`. A scheduled source can wake
+the connection and then return no packet (for example, after cache expiry).
+The packet builder records that it actually polled a source before allowing an
+ACK-only packet in this case; ordinary stream sendability assertions remain
+active. Its regression test combines an empty scheduled source with pending ACKs.

@@ -254,8 +254,11 @@ impl Publication {
                 .with_context(|| format!("create {name} track"))
         };
         let direct = control.is_some() && snapshots.is_none();
-        let mut video_datagrams = direct.then(|| live_datagrams(VIDEO_DATAGRAM)).transpose()?;
-        let mut audio_datagrams = (direct && audio.is_some())
+        let mut video_datagrams = control
+            .is_some()
+            .then(|| live_datagrams(VIDEO_DATAGRAM))
+            .transpose()?;
+        let mut audio_datagrams = (control.is_some() && audio.is_some())
             .then(|| live_datagrams(AUDIO_DATAGRAM))
             .transpose()?;
         let datagram_video = media_datagrams::MediaDatagrams::configured(true, direct && repair);

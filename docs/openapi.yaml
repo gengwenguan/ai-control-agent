@@ -505,6 +505,10 @@ paths:
         in the send cache. The built-in browser waits up to 200 ms when opted in
         and 100 ms otherwise, subject to its six-frame window. Audio is not retried.
         Admission tickets still use SETUP.
+        Hub room publications also advertise the Datagram media tracks on new
+        phone builds, but do not enable this direct-session repair option.
+        The Hub selects tracks on demand; mixed reliable/Datagram viewers
+        require both copies of encoded media on the phone-to-Hub hop.
         When Catalog control.mediaSwitch is true, subscribe to both video
         tracks and to both audio tracks when playing audio. The sender selects
         one media pair per session. The reliable setMediaTransport command

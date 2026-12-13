@@ -216,6 +216,12 @@ async fn run_control(
         let mut result_index = 0;
         let mut pending_snapshot = None;
         let mut video = Video::default();
+        let mut datagram_video = VideoDatagrams::new(publication.datagram_video.clone());
+        let datagram_audio = publication.datagram_audio.clone();
+        let mut video_packets_wanted = false;
+        let mut audio_packets_wanted = false;
+        let mut capture_requested = false;
+        let mut audio_requested = false;
         let mut video_demand = publication.video.demand();
         let refresh_demand = video_demand.clone();
         let mut audio_demand = publication.audio.as_ref().map(track::Producer::demand);
@@ -262,6 +268,9 @@ async fn run_control(
                             }
                         }
                         Command::Ping => (),
+                        Command::RequestVideoKey => {
+                            if allow_video && video_packets_wanted { key_frame(state); }
+                        }
                         _ => bail!(CloseReason::InvalidCommand),
                     }
                 }
@@ -304,34 +313,48 @@ async fn run_control(
                         }
                     }
                     Reply::AllowVideo => {
-                        allow_video = video_demand.wanted();
+                        allow_video = capture_requested;
                         frames = state.video.subscribe();
                         if allow_video { key_frame(state); }
                     }
                 },
                 wanted = video_demand.wanted_changed() => {
                     let active = wanted?;
-                    allow_video = false;
                     if !active {
                         video.discard(&publication.video)?;
                         video = Video::default();
                         waiting_for_key = false;
                     }
-                    notify(Event::Video { id: id.into(), active })?;
+                    if active && allow_video { key_frame(state); }
                 }
-                refresh = refresh_demand.refresh(), if allow_video && !waiting_for_key => {
+                priority = async { publication.video_datagrams.as_mut().unwrap().priority_changed().await },
+                    if publication.video_datagrams.is_some() => {
+                    video_packets_wanted = priority.is_some();
+                    datagram_video.clear();
+                    if video_packets_wanted && allow_video { key_frame(state); }
+                }
+                priority = async { publication.audio_datagrams.as_mut().unwrap().priority_changed().await },
+                    if publication.audio_datagrams.is_some() => {
+                    audio_packets_wanted = priority.is_some();
+                    if !audio_packets_wanted { datagram_audio.clear(); }
+                }
+                refresh = refresh_demand.refresh(), if allow_video && video_demand.wanted() && !waiting_for_key => {
                     refresh?;
                     waiting_for_key = true;
                     key_frame(state);
                 }
                 unit = frames.recv(), if allow_video => match unit {
                     Ok(unit) => {
-                        let refreshing = waiting_for_key && !unit.key_frame();
-                        waiting_for_key = video.on_frame(publication, unit)? || refreshing;
-                        if waiting_for_key { key_frame(state); }
+                        if video_packets_wanted && !datagram_video.start(publication, unit.clone())? { key_frame(state); }
+                        if video_demand.wanted() {
+                            let refreshing = waiting_for_key && !unit.key_frame();
+                            waiting_for_key = video.on_frame(publication, unit)? || refreshing;
+                            if waiting_for_key { key_frame(state); }
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         video.discard(&publication.video)?;
+                        datagram_video.clear();
                         waiting_for_key = true;
                         key_frame(state);
                     }
@@ -339,23 +362,47 @@ async fn run_control(
                 },
                 wanted = async { audio_demand.as_mut().unwrap().wanted_changed().await },
                     if audio_demand.is_some() => {
-                    let active = wanted?;
-                    if active { audio_frames = state.audio.subscribe(); }
-                    notify(Event::Audio { id: id.into(), active })?;
+                    wanted?;
                 }
-                packet = audio_frames.recv(), if audio_demand.as_ref().is_some_and(|d| d.wanted()) => {
+                packet = audio_frames.recv(), if audio_requested => {
                     if let Ok(packet) = packet {
-                        let _ = publication.audio.as_mut().unwrap().write_frame(packet.frame);
+                        if audio_packets_wanted { datagram_audio.audio(packet.clone())?; }
+                        if audio_demand.as_ref().is_some_and(|d| d.wanted()) {
+                            let _ = publication.audio.as_mut().unwrap().write_frame(packet.frame);
+                        }
                     }
                 }
                 _ = tick.tick(), if allow_video => {
-                    if video.stalled() {
+                    if video_packets_wanted && datagram_video.source.needs_key() { key_frame(state); }
+                    if video_demand.wanted() && video.stalled() {
                         video.discard(&publication.video)?;
                         video = Video::default();
                         waiting_for_key = true;
                         key_frame(state);
                     }
                 }
+            }
+            let wanted = video_demand.wanted() || video_packets_wanted;
+            if wanted != capture_requested {
+                capture_requested = wanted;
+                allow_video = false;
+                datagram_video.clear();
+                notify(Event::Video {
+                    id: id.into(),
+                    active: wanted,
+                })?;
+            }
+            let wanted = audio_demand.as_ref().is_some_and(|d| d.wanted()) || audio_packets_wanted;
+            if wanted != audio_requested {
+                audio_requested = wanted;
+                audio_frames = state.audio.subscribe();
+                if !wanted {
+                    datagram_audio.clear();
+                }
+                notify(Event::Audio {
+                    id: id.into(),
+                    active: wanted,
+                })?;
             }
         }
     };
