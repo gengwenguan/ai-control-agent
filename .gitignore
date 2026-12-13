@@ -13,6 +13,7 @@
 local.properties
 **/build/
 /moq/native/target/
+/moq/.deps/
 /moq/web/node_modules/
 *.iml
 .DS_Store

@@ -1,4 +1,6 @@
 use super::*;
+use moq_net::datagram;
+use std::sync::Arc;
 
 fn unit(timestamp: u64, key: bool) -> Result<AccessUnit> {
     let header = serde_json::json!({
@@ -14,16 +16,46 @@ fn unit(timestamp: u64, key: bool) -> Result<AccessUnit> {
 }
 
 #[tokio::test]
-async fn datagrams_reassemble_the_largest_access_unit_across_batches() -> Result<()> {
+async fn enqueue_retains_one_au_without_eager_fragment_allocation() -> Result<()> {
+    for (variant, size) in [("control", 1966), ("stress", 256 * 1024)] {
+        let mut publication = Publication::new("allocation-fixture", None, false)?;
+        let template = unit(1, true)?;
+        publication.configure_video(template.config())?;
+        let mut packet = template.bytes.to_vec();
+        packet.resize(size, 0x65);
+        let frame = AccessUnit::parse(packet.into())?;
+        let mut writer = VideoDatagrams::new(MediaDatagrams::new(true));
+        let demand = 1;
+        let sizing = frame.bytes.len();
+        let (result, observed) =
+            crate::media_datagrams::tests::measure(|| writer.start(&mut publication, frame));
+        assert!(result?);
+        println!(
+            "UT_ALLOCATION {}",
+            serde_json::json!({
+                "id": "allocation-26", "variant": variant,
+                "test": "video::tests::enqueue_retains_one_au_without_eager_fragment_allocation",
+                "demand": demand, "sizing": sizing, "metric": "bytes",
+                "observed": observed, "status": "completed",
+            })
+        );
+        assert!(observed < 1024, "enqueue copied/split an AU: {observed}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn datagrams_reassemble_the_largest_access_unit_on_demand() -> Result<()> {
     let mut publication = Publication::new("video-fixture", None, false)?;
     let broadcast = moq_net::broadcast::Producer::new(moq_net::broadcast::Info::default());
     let mut track = broadcast
         .create_datagrams("fixture", datagram::Info::default())
         .context("missing fixture track")?;
+    let source = MediaDatagrams::new(true);
+    track.set_source(Arc::new(source.clone()))?;
     let mut reader = track.consume();
-    let mut writer = VideoDatagrams::default();
+    let mut writer = VideoDatagrams::new(source);
     assert!(!writer.start(&mut publication, unit(1_000_000, false)?)?);
-    assert!(writer.deadline().is_none());
 
     let key = unit(1_033_333, true)?;
     let mut original = key.bytes.to_vec();
@@ -35,27 +67,41 @@ async fn datagrams_reassemble_the_largest_access_unit_across_batches() -> Result
     let mut rebuilt = Vec::new();
     let mut index = 0u16;
     // 256 KiB split into chunks of at most 983 bytes yields 267 fragments.
-    while writer.deadline().is_some() {
-        assert!(writer.send_batch(&mut track)?);
-        for _ in 0..(267 - index).min(12) {
-            let packet = tokio::time::timeout(Duration::from_secs(1), reader.recv())
-                .await??
-                .context("missing fragment")?;
-            let mut header = [0u8; 17];
-            header[..4].copy_from_slice(&2u32.to_be_bytes());
-            header[4..6].copy_from_slice(&index.to_be_bytes());
-            header[6..8].copy_from_slice(&267u16.to_be_bytes());
-            header[8] = 1;
-            header[9..].copy_from_slice(&1_033_333u64.to_be_bytes());
-            assert_eq!(&packet.payload[..17], &header);
-            assert_eq!(packet.timestamp.value(), (2 << 16) | u64::from(index));
-            assert!(packet.payload.len() <= 1000);
-            rebuilt.extend_from_slice(&packet.payload[17..]);
-            index += 1;
-        }
+    while index < 267 {
+        let packet = tokio::time::timeout(Duration::from_secs(1), reader.recv())
+            .await??
+            .context("missing fragment")?;
+        let mut header = [0u8; 17];
+        header[..4].copy_from_slice(&1u32.to_be_bytes());
+        header[4..6].copy_from_slice(&index.to_be_bytes());
+        header[6..8].copy_from_slice(&267u16.to_be_bytes());
+        header[8] = 1;
+        header[9..].copy_from_slice(&1_033_333u64.to_be_bytes());
+        assert_eq!(&packet.payload[..17], &header);
+        assert_eq!(packet.timestamp.value(), (1 << 16) | u64::from(index));
+        assert!(packet.payload.len() <= 1000);
+        rebuilt.extend_from_slice(&packet.payload[17..]);
+        index += 1;
     }
     assert_eq!(index, 267);
     assert_eq!(rebuilt, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn datagrams_epoch_change_and_clear_require_a_new_key() -> Result<()> {
+    let source = MediaDatagrams::new(true);
+    let mut writer = VideoDatagrams::new(source.clone());
+    let mut publication = Publication::new("epoch-fixture", None, false)?;
+    assert!(writer.start(&mut publication, unit(1, true)?)?);
+    let mut changed = unit(2, false)?;
+    changed.header.screen_epoch = "2".into();
+    assert!(!writer.start(&mut publication, changed)?);
+    assert!(!writer.start(&mut publication, unit(3, false)?)?);
+    assert!(writer.start(&mut publication, unit(4, true)?)?);
+    writer.clear();
+    assert!(!writer.start(&mut publication, unit(5, false)?)?);
+    assert!(writer.start(&mut publication, unit(6, true)?)?);
     Ok(())
 }
 

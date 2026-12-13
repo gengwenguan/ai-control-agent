@@ -180,6 +180,7 @@ MoQ 网页持续拖动可使用 Catalog 声明的 `drag-moves` 轨道发送普�
 在仓库根目录运行（`$TMPDIR` 指向仓库外目录）：
 
 ```sh
+python3 moq/prepare-deps.py
 cargo +1.95.0 build --locked --manifest-path moq/native/Cargo.toml --examples
 (cd moq/web && npm ci && node build.mjs "$TMPDIR/moq.js")
 python3 tests/integration/moq_catalog.py moq/native/target/debug/examples/catalog "$TMPDIR/moq.js"
@@ -371,8 +372,16 @@ MoQ 模式在取票时确定是否声明 `audio` 轨；有订阅才接入共享 
 等待超时则在原会话恢复旧路。控制轨和媒体订阅在切换时都不重建。
 旧端继续按订阅选择媒体；WSS 播放中只保存偏好，下次进入 MoQ 时生效。
 `video-datagram` 将包括 IDR 在内的 AU 按 983 字节切片，加 17 字节头，
-每片一个 MoQ 对象，Group ID 由帧号与片号组成。发送端分批写入，避免大 IDR
-一次占满 SDK 的单轨 64 包 / 64 KiB 缓冲。Datagram 档在 WebTransport 建连时
+每片一个 MoQ 对象，Group ID 由帧号与片号组成。手机直连发布端通过 QUIC 发送回调
+按拥塞控制和 pacing 的发送机会生成分片，绕过 SDK 单轨 64 包 / 64 KiB 推送环。
+应用只保留不可变 AU 引用，每个订阅有独立游标；每次回调最多构造一片。
+视频队列上限为 16 帧 / 512 KiB，发送时丢弃进入 native 层已满 250 ms 的帧。
+新 IDR 可取代尚未发完的旧 GOP；丢失或过期帧之后不再发送依赖它的 P 帧，
+从保留的最新有效 IDR 恢复，没有 IDR 时置位请求标记，由 peer 循环限频请求编码器。
+回调不访问会话或 JNI；帧号在清队列和模式切换后不复用。
+音频队列上限为 8 包，进入 native 层满 120 ms 的 Opus 包在发送时丢弃，
+静音、取消订阅或换路清空待发队列。这里的帧龄不是采集到显示的端到端上限。
+Datagram 档在 WebTransport 建连时
 把接收队列设为 128 包，避免 Chromium 默认只缓存 1 包而在传输层丢掉分片；
 支持切换时从可靠流入场也预先设置队列。浏览器最多保留 6 个帧号，组帧和等待缺口的 100 ms
 窗口从收到能表明缺口的首个分片起算，迟到分片不会延长窗口。缺帧时若已有完整且未过期的
@@ -380,6 +389,16 @@ MoQ 模式在取票时确定是否声明 `audio` 轨；有订阅才接入共享 
 没有媒体补发、FEC 或视频消费回执。
 `audio-datagram` 一个对象承载一个现有 Opus 包，丢弃超长、重复或迟到包。
 回环验证覆盖大于单轨缓冲的 80 KiB IDR、乱序、缺 IDR / 普通帧分片、整帧丢失及静音。
+回调接入后，本机 native 测试、Chromium Datagram/可靠流/延迟关键帧回归、
+MoQ APK 构建与 Lint 通过。新增资源测试中，1,966 字节和 256 KiB AU 的入队
+仅分配固定大小元数据，每次发送回调只分配 1,000 字节分片；最大 AU 重组 267 片。
+未部署实机，未据此确认 MI6/K50 弱网长期稳定性。Hub 房间仍使用可靠媒体轨道。
+
+原生依赖采用固定发布包加仓库补丁，维护说明见 [moq/patches/README.md](../moq/patches/README.md)。
+`moq/prepare-deps.py` 优先使用 Cargo 下载缓存，校验归档 SHA-256 后应用补丁到
+忽略目录 `moq/.deps/`；不修改 Cargo registry 或依赖开发工作区。
+Android 构建自动执行准备步骤；直接运行 Cargo 前先手动执行一次。
+锁文件保持 moq-net/moq-tokio 0.22.0、kuic 0.1.1 和原有间接依赖版本。
 网页 `AudioDecoder` 解码后用 Web Audio 排程，WSS 在播放排程或丢弃后发送累计 ACK。
 解码输出按顺序关联输入序号，避免浏览器微秒时间戳取整导致 ACK 丢失。
 音频错误关闭音频订阅，视频和控制保持各自生命周期。视频模式默认开启声音，

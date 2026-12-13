@@ -11,6 +11,7 @@ use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 
 pub mod bridge;
+mod media_datagrams;
 mod video;
 
 #[cfg(target_os = "android")]
@@ -152,6 +153,8 @@ pub struct Publication {
     pub video_datagrams: Option<datagram::Producer>,
     pub audio: Option<track::Producer>,
     pub audio_datagrams: Option<datagram::Producer>,
+    pub(crate) datagram_video: media_datagrams::MediaDatagrams,
+    pub(crate) datagram_audio: media_datagrams::MediaDatagrams,
     pub results: Option<track::Producer>,
     pub screenshots: Option<track::Producer>,
     control: Option<ControlCatalog>,
@@ -242,10 +245,19 @@ impl Publication {
                 .with_context(|| format!("create {name} track"))
         };
         let direct = control.is_some() && snapshots.is_none();
-        let video_datagrams = direct.then(|| live_datagrams(VIDEO_DATAGRAM)).transpose()?;
-        let audio_datagrams = (direct && audio.is_some())
+        let mut video_datagrams = direct.then(|| live_datagrams(VIDEO_DATAGRAM)).transpose()?;
+        let mut audio_datagrams = (direct && audio.is_some())
             .then(|| live_datagrams(AUDIO_DATAGRAM))
             .transpose()?;
+        let datagram_video = media_datagrams::MediaDatagrams::new(true);
+        let datagram_audio = media_datagrams::MediaDatagrams::new(false);
+        // Install before the origin is exposed: existing consumers cannot change source.
+        if let Some(track) = video_datagrams.as_mut() {
+            track.set_source(Arc::new(datagram_video.clone()))?;
+        }
+        if let Some(track) = audio_datagrams.as_mut() {
+            track.set_source(Arc::new(datagram_audio.clone()))?;
+        }
         let mut publication = Self {
             _route: route,
             origin,
@@ -254,6 +266,8 @@ impl Publication {
             video_datagrams,
             audio,
             audio_datagrams,
+            datagram_video,
+            datagram_audio,
             results,
             screenshots,
             control,

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::video::{AccessUnit, DATAGRAM_LIMIT, MAX_PACKET, Video, VideoDatagrams, VideoProgress};
+use crate::media_datagrams::AudioPacket;
+use crate::video::{AccessUnit, MAX_PACKET, Video, VideoDatagrams, VideoProgress};
 use crate::{ControlCatalog, Identity, Publication, endpoint_matches, listen};
 
 #[path = "hub.rs"]
@@ -137,7 +138,7 @@ struct Peer {
 struct Shared {
     events: flume::Sender<Event>,
     video: broadcast::Sender<AccessUnit>,
-    audio: broadcast::Sender<frame::Frame>,
+    audio: broadcast::Sender<AudioPacket>,
     peers: Mutex<HashMap<String, Peer>>,
     tickets: Mutex<HashMap<String, Ticket>>,
     alive: AtomicBool,
@@ -249,7 +250,10 @@ impl Bridge {
             && packet.len() <= MAX_MESSAGE
             && let Ok(timestamp) = Timestamp::from_micros(timestamp_us)
         {
-            let _ = self.state.audio.send(frame::Frame::new(timestamp, packet));
+            let _ = self.state.audio.send(AudioPacket {
+                frame: frame::Frame::new(timestamp, packet),
+                captured: Instant::now(),
+            });
         }
     }
 
@@ -425,7 +429,8 @@ async fn peer(
     // Dropping an unfinished video group first can race that close with a
     // generic protocol/track error and hide the actual timeout reason.
     let mut video = Video::default();
-    let mut datagram_video = VideoDatagrams::default();
+    let mut datagram_video = VideoDatagrams::new(publication.datagram_video.clone());
+    let datagram_audio = publication.datagram_audio.clone();
     let mut result_index = 0;
 
     let (reason, detail) = {
@@ -439,7 +444,7 @@ async fn peer(
             let mut video_datagrams_wanted = false;
             let mut audio_stream_wanted = false;
             let mut audio_datagrams_wanted = false;
-            let mut audio_frames: Option<broadcast::Receiver<frame::Frame>> = None;
+            let mut audio_frames: Option<broadcast::Receiver<AudioPacket>> = None;
             let mut audio_last = None;
             let mut requested = false;
             let mut allowed = false;
@@ -457,7 +462,6 @@ async fn peer(
             tokio::pin!(open_feedback, open_moves);
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
-                let batch_at = datagram_video.deadline();
                 let stream_active = MediaTransport::Stream.active(
                     media,
                     video_stream_wanted,
@@ -595,22 +599,20 @@ async fn peer(
                     },
                     priority = async { publication.audio_datagrams.as_mut().unwrap().priority_changed().await }, if publication.audio_datagrams.is_some() => {
                         audio_datagrams_wanted = priority.is_some();
+                        if !audio_datagrams_wanted { datagram_audio.clear(); }
                     },
                     packet = async { audio_frames.as_mut().unwrap().recv().await }, if audio_frames.is_some() => {
                         if let Ok(packet) = packet {
-                            let pts = packet.timestamp.value();
+                            let pts = packet.frame.timestamp.value();
                             if audio_last.is_none_or(|last| pts > last) {
                                 audio_last = Some(pts);
                                 if MediaTransport::Datagram.active(media, audio_stream_wanted, audio_datagrams_wanted)
-                                    && packet.payload.len() <= DATAGRAM_LIMIT
-                                    && let Some(track) = publication.audio_datagrams.as_mut()
                                 {
-                                    let _ = track.write(datagram::Datagram::new(
-                                        Timestamp::unscaled(pts), packet.payload.clone()));
+                                    datagram_audio.audio(packet.clone())?;
                                 }
                                 if MediaTransport::Stream.active(media, audio_stream_wanted, audio_datagrams_wanted)
                                     && let Some(track) = publication.audio.as_mut() {
-                                    let _ = track.write_frame(packet);
+                                    let _ = track.write_frame(packet.frame);
                                 }
                             }
                         }
@@ -622,12 +624,7 @@ async fn peer(
                         waiting_for_key = true;
                         key_frame(state);
                     },
-                    _ = async { tokio::time::sleep_until(batch_at.unwrap()).await }, if allowed && batch_at.is_some() => {
-                        if !datagram_video.send_batch(publication.video_datagrams.as_mut().unwrap())? {
-                            key_frame(state);
-                        }
-                    },
-                    unit = frames.recv(), if allowed && batch_at.is_none() => match unit {
+                    unit = frames.recv(), if allowed => match unit {
                         Ok(frame) => {
                             if frame.key_frame() && let Some((target, request_id)) = switch
                                 && target.active(Some(target), video_stream_wanted, video_datagrams_wanted) {
@@ -635,6 +632,7 @@ async fn peer(
                                     video.discard(&publication.video)?;
                                     video = Video::default();
                                     datagram_video.clear();
+                                    datagram_audio.clear();
                                     waiting_for_key = false;
                                 }
                                 media = Some(target);
@@ -667,6 +665,11 @@ async fn peer(
                         Err(error) => return Err::<(), anyhow::Error>(error.into()),
                     },
                     _ = tick.tick() => {
+                        if allowed && datagram_active && datagram_video.source.needs_key() {
+                            // Callback sets only a flag. Encoder/JNI work stays outside
+                            // QUIC's connection lock; retry through the shared rate limit.
+                            key_frame(state);
+                        }
                         if allowed && let Some((target, _)) = switch
                             && target.active(Some(target), video_stream_wanted, video_datagrams_wanted) {
                             // A request made just after a preceding IDR can be
@@ -685,6 +688,7 @@ async fn peer(
                 if video_wanted != requested {
                     requested = video_wanted;
                     allowed = false;
+                    datagram_video.clear();
                     notify(Event::Video {
                         id: id.into(),
                         active: requested,

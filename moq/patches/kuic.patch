@@ -1,0 +1,784 @@
+--- a/src/connection/datagram.rs
++++ b/src/connection/datagram.rs
+@@ -17,6 +17,29 @@
+ 	transport_parameters::TransportParameters,
+ };
+ 
++/// A lazy, nonblocking producer of unreliable payloads.
++///
++/// Called only when QUIC can build a data packet and this source wins its send-group
++/// turn. `max_size` is the current path/peer payload limit. Return `None` to sleep
++/// until [`Datagrams::notify_source`]. Return at most `max_size` bytes; an invalid
++/// result is discarded and sleeps until notified. At most one result is retained
++/// while finishing the current packet.
++///
++/// The driver may hold its connection lock: never block, call back into the
++/// connection, or acquire a lock whose owner may call the connection. Release
++/// application locks before notifying. A source must not own its connection.
++pub trait Source: Send + Sync + 'static {
++	/// Produce one payload, or sleep until the registration is notified.
++	fn next_datagram(&mut self, max_size: usize) -> Option<Bytes>;
++}
++
++/// A source registration, scoped to the connection that created it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SourceId {
++	pub(super) tag: super::ConnectionTag,
++	pub(super) index: u64,
++}
++
+ /// API to control datagram traffic
+ pub struct Datagrams<'a> {
+ 	pub(super) config: &'a transport::Config,
+@@ -30,6 +53,28 @@
+ }
+ 
+ impl Datagrams<'_> {
++	/// Register an initially ready source with the same scheduling as [`Self::send`].
++	/// The caller must remove the registration when its subscription ends.
++	pub fn add_source(&mut self, source: Box<dyn Source>, options: send::Options<'_>) -> Result<SourceId, Error> {
++		if self.streams.waits.lost().is_some() {
++			return Err(Error::ConnectionLost);
++		}
++		let max = self.max_size().ok_or(Error::Unsupported)?;
++		Ok(self.streams.add_datagram_source(source, options, max))
++	}
++
++	/// Wake an idle source. Notifications coalesce; removed IDs are harmless.
++	///
++	/// # Panics
++	/// When the ID belongs to another connection.
++	pub fn notify_source(&mut self, id: SourceId) {
++		self.streams.notify_datagram_source(id);
++	}
++
++	/// Cancel a source and discard its one pending payload, if any.
++	pub fn remove_source(&mut self, id: SourceId) {
++		self.streams.remove_datagram_source(id);
++	}
+ 	/// Queue an unreliable datagram, scheduled by `options`
+ 	///
+ 	/// The datagram is scheduled like one of its group's streams at its priority: it waits
+@@ -75,6 +120,7 @@
+ 			return;
+ 		};
+ 		self.streams.drop_oversized_datagrams(max_datagram_size);
++		self.streams.set_datagram_max_size(max_datagram_size);
+ 	}
+ 
+ 	/// Compute the maximum size of datagrams that may be passed to [`send`](Self::send)
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -4551,6 +4551,7 @@
+ 
+ 	fn close_common(&mut self) {
+ 		trace!("connection closed");
++		self.streams.clear_datagram_sources();
+ 		for &timer in &Timer::VALUES {
+ 			self.timers.stop(timer);
+ 		}
+--- a/src/connection/route.rs
++++ b/src/connection/route.rs
+@@ -59,7 +59,9 @@
+ 	/// which moved out of BBR3's boxed state (1,344 B to 1,296 B), so a connection grew 8 B net.
+ 	#[test]
+ 	fn one_path_layout() {
+-		assert!(size_of::<Conn<One>>() <= 7744);
++		// The optional Datagram Source registry adds one pointer; it is allocated
++		// only for applications using that API.
++		assert!(size_of::<Conn<One>>() <= 7752);
+ 		assert!(size_of::<PathData>() <= 568);
+ 		assert!(size_of::<SentPacket>() <= 128);
+ 		assert!(size_of::<ConnectionMeta>() <= 168);
+--- a/src/connection/streams/mod.rs
++++ b/src/connection/streams/mod.rs
+@@ -2,6 +2,7 @@
+ 
+ use tracing::trace;
+ 
++use super::datagram::{Source, SourceId};
+ use super::spaces::{Retransmits, ThinRetransmits};
+ use crate::{Dir, StreamId, connection::Error, frame};
+ 
+@@ -146,6 +147,68 @@
+ }
+ 
+ impl StreamsState {
++	pub(crate) fn add_datagram_source(
++		&mut self,
++		source: Box<dyn Source>,
++		options: send::Options<'_>,
++		max: usize,
++	) -> SourceId {
++		let group = options.group.map(|g| g.index(self.tag));
++		let sources = self.sources.get_or_insert_with(Default::default);
++		let index = sources.next;
++		sources.next = index.checked_add(1).expect("source IDs exhausted");
++		let mut state = SourceState {
++			source,
++			slot: schedule::Slot::default(),
++			priority: options.priority,
++			cached: None,
++		};
++		self.pending.source(index, &mut state.slot, group, options.priority);
++		sources.entries.insert(index, state);
++		sources.max_size = max;
++		self.waits.wake_transmit();
++		SourceId { tag: self.tag, index }
++	}
++
++	pub(crate) fn notify_datagram_source(&mut self, id: SourceId) {
++		assert_eq!(id.tag, self.tag, "source used on another connection");
++		if self.waits.lost().is_some() {
++			return;
++		}
++		if let Some(source) = self
++			.sources
++			.as_mut()
++			.and_then(|sources| sources.entries.get_mut(&id.index))
++		{
++			self.pending.push_source(id.index, &mut source.slot, source.priority);
++			self.waits.wake_transmit();
++		}
++	}
++
++	pub(crate) fn remove_datagram_source(&mut self, id: SourceId) {
++		assert_eq!(id.tag, self.tag, "source used on another connection");
++		if let Some(mut source) = self
++			.sources
++			.as_mut()
++			.and_then(|sources| sources.entries.remove(&id.index))
++		{
++			self.pending.leave(&mut source.slot);
++		}
++	}
++
++	pub(crate) fn clear_datagram_sources(&mut self) {
++		if let Some(sources) = self.sources.take() {
++			for (_, mut source) in sources.entries {
++				self.pending.leave(&mut source.slot);
++			}
++		}
++	}
++
++	pub(crate) fn set_datagram_max_size(&mut self, max: usize) {
++		if let Some(sources) = self.sources.as_mut() {
++			sources.max_size = max;
++		}
++	}
+ 	/// Queue a datagram scheduled by `options`, within `budget` bytes of queued datagrams.
+ 	///
+ 	/// Returns whether it stayed queued rather than being evicted itself.
+@@ -186,6 +249,23 @@
+ 	}
+ }
+ 
++struct SourceState {
++	source: Box<dyn Source>,
++	slot: schedule::Slot,
++	priority: i64,
++	cached: Option<frame::OutgoingDatagram>,
++}
++
++#[derive(Default)]
++struct Sources {
++	entries: rustc_hash::FxHashMap<u64, SourceState>,
++	next: u64,
++	max_size: usize,
++}
++
++#[cfg(test)]
++mod source_tests;
++
+ #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+ enum StreamHalf {
+ 	Send,
+--- a/src/connection/streams/schedule.rs
++++ b/src/connection/streams/schedule.rs
+@@ -53,6 +53,8 @@
+ /// What to send next, from [`Schedule::pop`].
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(super) enum Next<K> {
++	/// A pull source, competing in the same queue as buffered datagrams.
++	Source(u64),
+ 	/// A stream, out of the schedule until [`Schedule::sent`] reports back.
+ 	Stream(K),
+ 	/// The datagram heading a group, or the ungrouped queue with `None`. It stays queued
+@@ -62,6 +64,7 @@
+ 
+ #[derive(Debug)]
+ enum Item<K, D> {
++	Source(u64),
+ 	Stream(K),
+ 	/// A datagram and the bytes of its frame, which it holds against the budget.
+ 	Datagram(D, usize),
+@@ -92,10 +95,11 @@
+ 		if let Item::Datagram(..) = head.get() {
+ 			return Some(Next::Datagram(group));
+ 		}
+-		let Item::Stream(id) = head.remove() else {
+-			unreachable!("checked for a stream");
+-		};
+-		Some(Next::Stream(id))
++		Some(match head.remove() {
++			Item::Stream(id) => Next::Stream(id),
++			Item::Source(id) => Next::Source(id),
++			Item::Datagram(..) => unreachable!("checked for a datagram"),
++		})
+ 	}
+ 
+ 	fn remove(&mut self, queued: Queued) {
+@@ -322,6 +326,38 @@
+ 		self.activate(slot.group);
+ 	}
+ 
++	pub(super) fn source(&mut self, id: u64, slot: &mut Slot, group: Option<usize>, priority: i64) {
++		slot.group = group;
++		if let Some(group) = group {
++			assert!(!self.groups[group].closed, "source joined a closed group");
++			self.groups[group].members += 1;
++		}
++		self.push_source(id, slot, priority);
++	}
++
++	pub(super) fn push_source(&mut self, id: u64, slot: &mut Slot, priority: i64) {
++		if slot.queued.is_some() {
++			return;
++		}
++		self.recency -= 1;
++		let key = (priority, true, self.recency);
++		slot.queued = Some(Queued::At(key));
++		self.queue(slot.group).items.insert(key, Item::Source(id));
++		self.streams += 1;
++		self.activate(slot.group);
++	}
++
++	pub(super) fn sent_source(&mut self, id: u64, slot: &mut Slot, bytes: usize, priority: Option<i64>) {
++		slot.queued = None;
++		if let Some(group) = slot.group {
++			self.groups[group].deficit -= bytes as i64;
++		}
++		match priority {
++			Some(priority) => self.push_source(id, slot, priority),
++			None => self.deactivate(slot.group),
++		}
++	}
++
+ 	/// Move a queued stream to `priority`, behind its group's queued streams there.
+ 	///
+ 	/// A stream its group resumes first keeps that place, taking the new priority the next
+@@ -473,7 +509,7 @@
+ 	/// [`Self::sent_datagram`] takes it, so one that does not fit waits for the next packet.
+ 	pub(super) fn pop(&mut self) -> Option<Next<K>> {
+ 		let next = self.pop_next();
+-		if let Some(Next::Stream(_)) = next {
++		if let Some(Next::Stream(_) | Next::Source(_)) = next {
+ 			self.streams -= 1;
+ 		}
+ 		next
+@@ -738,6 +774,7 @@
+ 		/// Send one frame of up to `frame` bytes or one datagram, returning its id.
+ 		fn step(&mut self, frame: usize) -> Option<u64> {
+ 			let id = match self.schedule.pop()? {
++				Next::Source(_) => unreachable!("this fixture only queues streams and datagrams"),
+ 				Next::Stream(id) => id,
+ 				Next::Datagram(group) => {
+ 					return Some(self.schedule.sent_datagram(group).0);
+--- /dev/null
++++ b/src/connection/streams/source_tests.rs
+@@ -0,0 +1,154 @@
++use super::*;
++
++struct Once(Option<bytes::Bytes>);
++impl Source for Once {
++	fn next_datagram(&mut self, _: usize) -> Option<bytes::Bytes> {
++		self.0.take()
++	}
++}
++
++fn state() -> StreamsState {
++	StreamsState::new(
++		crate::Side::Client,
++		0u32.into(),
++		0u32.into(),
++		65536,
++		65536u32.into(),
++		65536u32.into(),
++	)
++}
++
++#[test]
++fn source_packet_tail_deferral_is_bounded_by_ready_sources() {
++	let mut allocations = Vec::new();
++	for (variant, max) in [("control", 1200), ("stress", 60000)] {
++		let mut state = state();
++		let payload = bytes::Bytes::from(vec![7; 1000]);
++		let id = state.add_datagram_source(Box::new(Once(Some(payload))), Default::default(), max);
++		let mut packet = Vec::with_capacity(1200);
++		let mut written = frame::StreamMetaVec::new();
++		let observed = crate::tests::datagram_source::allocated(|| {
++			assert_eq!(state.write_frames(&mut packet, 0..512, true, &mut written), 0);
++		});
++		assert!(packet.is_empty());
++		assert_eq!(
++			state.sources.as_ref().unwrap().entries[&id.index]
++				.cached
++				.as_ref()
++				.unwrap()
++				.len(),
++			1000
++		);
++		for id in ["allocation-13", "allocation-14"] {
++			println!(
++				"UT_ALLOCATION {{\"id\":\"{id}\",\"variant\":\"{variant}\",\"test\":\"source_packet_tail_deferral_is_bounded_by_ready_sources\",\"demand\":1,\"sizing\":{max},\"metric\":\"bytes\",\"observed\":{observed},\"status\":\"completed\"}}"
++			);
++		}
++		allocations.push(observed);
++		assert_eq!(state.write_frames(&mut packet, 0..1200, true, &mut written), 1);
++		assert!(state.sources.as_ref().unwrap().entries[&id.index].cached.is_none());
++		state.remove_datagram_source(id);
++		assert!(state.pending.is_empty());
++	}
++	assert_eq!(
++		allocations[0], allocations[1],
++		"a larger peer MTU must not reserve extra deferred payloads"
++	);
++}
++
++#[test]
++fn source_storage_depends_on_registrations_not_mtu() {
++	for (id, source, reason) in [
++		(
++			"allocation-1",
++			"connection/datagram.rs:Source/add_source",
++			"Trait and ID declarations plus validation; registration storage is measured by allocation-5 and allocation-9.",
++		),
++		(
++			"allocation-2",
++			"connection/datagram.rs:drop_oversized",
++			"Copies a scalar path limit; existing datagram retention has no new sizing calculation.",
++		),
++		(
++			"allocation-3",
++			"connection/mod.rs:close_common",
++			"Cancels and frees all source registrations; does not reserve memory.",
++		),
++		(
++			"allocation-4",
++			"connection/streams/mod.rs:imports",
++			"Imports only; no executable allocation.",
++		),
++		(
++			"allocation-6",
++			"connection/streams/mod.rs:SourceState",
++			"Type declaration only; no capacity calculation or allocation operation.",
++		),
++		(
++			"allocation-7",
++			"connection/streams/schedule.rs:Next/Item",
++			"Adds fixed-size enum variants; no capacity calculation.",
++		),
++		(
++			"allocation-8",
++			"connection/streams/schedule.rs:Queue::pop",
++			"Removes an existing node and returns its ID; no collection growth.",
++		),
++		(
++			"allocation-10",
++			"connection/streams/schedule.rs:Schedule::pop",
++			"Decrements queued count for a source as for a stream; no allocation.",
++		),
++		(
++			"allocation-11",
++			"connection/streams/state.rs:StreamsState",
++			"Field declarations only; registration allocation measured separately.",
++		),
++		(
++			"allocation-12",
++			"connection/streams/state.rs:StreamsState::new",
++			"Optional source registry starts as None; no allocation until registering a source.",
++		),
++	] {
++		println!(
++			"UT_ALLOCATION {{\"id\":\"{id}\",\"status\":\"not_applicable\",\"source\":\"{source}\",\"reason\":\"{reason}\"}}"
++		);
++	}
++	let mut capacities = Vec::new();
++	for (variant, max) in [("control", 1200), ("stress", 60000)] {
++		let mut state = state();
++		state.add_datagram_source(Box::new(Once(None)), Default::default(), max);
++		let capacity = state.sources.as_ref().unwrap().entries.capacity();
++		assert_eq!(state.sources.as_ref().unwrap().entries.len(), 1);
++		println!(
++			"UT_ALLOCATION {{\"id\":\"allocation-5\",\"variant\":\"{variant}\",\"test\":\"source_storage_depends_on_registrations_not_mtu\",\"demand\":1,\"sizing\":{max},\"metric\":\"capacity\",\"observed\":{capacity},\"status\":\"completed\"}}"
++		);
++		capacities.push(capacity);
++	}
++	assert_eq!(
++		capacities[0], capacities[1],
++		"path MTU must not reserve per-source payloads"
++	);
++}
++
++#[test]
++fn source_schedule_allocation_is_independent_of_priority_magnitude() {
++	let mut bytes = Vec::new();
++	for (variant, priority) in [("control", 1), ("stress", 1_000_000)] {
++		let mut state = state();
++		let source: Box<dyn Source> = Box::new(Once(None));
++		let observed = crate::tests::datagram_source::allocated(|| {
++			state.add_datagram_source(source, send::Options { group: None, priority }, 1200);
++		});
++		assert_eq!(state.sources.as_ref().unwrap().entries.len(), 1);
++		println!(
++			"UT_ALLOCATION {{\"id\":\"allocation-9\",\"variant\":\"{variant}\",\"test\":\"source_schedule_allocation_is_independent_of_priority_magnitude\",\"demand\":1,\"sizing\":{priority},\"metric\":\"bytes\",\"observed\":{observed},\"status\":\"completed\"}}"
++		);
++		bytes.push(observed);
++	}
++	assert!(bytes[0] > 0);
++	assert_eq!(
++		bytes[0], bytes[1],
++		"one source is one queue entry regardless of its priority value"
++	);
++}
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -68,6 +68,8 @@
+ 	pub(super) send_streams: usize,
+ 	/// Streams with outgoing data queued and outgoing datagrams, in the order to send them
+ 	pub(super) pending: Schedule<StreamId, frame::OutgoingDatagram>,
++	// Optional extension: the default send API costs only this pointer.
++	pub(super) sources: Option<Box<super::Sources>>,
+ 
+ 	/// The waiters on the streams and the connection, woken as their state changes
+ 	pub(crate) waits: Waits,
+@@ -233,6 +235,7 @@
+ 			next_reported_remote: [0, 0],
+ 			send_streams: 0,
+ 			pending: Schedule::new(),
++			sources: None,
+ 			waits: Waits::default(),
+ 			connection_blocked: IndexSet::default(),
+ 			max_data: 0,
+@@ -1005,12 +1008,45 @@
+ 	) -> u64 {
+ 		let max_buf_size = payload.end;
+ 		let mut datagrams = 0;
++		// A source that cannot fit this packet yields to streams/control. Restore its
++		// place only after the loop, so it cannot spin on this packet.
++		let mut deferred_sources = Vec::new();
+ 		while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
+ 			// Pop the next frame to send. A stream leaves the schedule once it has nothing
+ 			// left to send, so a reset one stays only for data below its Reliable Size.
+ 			let id = match self.pending.pop() {
+ 				None => break,
+ 				Some(Next::Stream(id)) => id,
++				Some(Next::Source(index)) => {
++					let sources = self.sources.as_mut().expect("source registry exists");
++					let max_size = sources.max_size;
++					let source = sources.entries.get_mut(&index).expect("scheduled source exists");
++					if source.cached.as_ref().is_some_and(|d| d.len() > max_size) {
++						source.cached = None;
++					}
++					if source.cached.is_none() {
++						source.cached = source
++							.source
++							.next_datagram(max_size)
++							.filter(|bytes| bytes.len() <= max_size)
++							.map(frame::OutgoingDatagram::new);
++					}
++					let Some(datagram) = source.cached.as_ref() else {
++						self.pending.sent_source(index, &mut source.slot, 0, None);
++						continue;
++					};
++					let size = datagram.size();
++					if buf.len() + size > max_buf_size {
++						self.pending.sent_source(index, &mut source.slot, 0, None);
++						deferred_sources.push(index);
++						continue;
++					}
++					source.cached.take().unwrap().encode(buf);
++					self.pending
++						.sent_source(index, &mut source.slot, size, Some(source.priority));
++					datagrams += 1;
++					continue;
++				}
+ 				Some(Next::Datagram(group)) => {
+ 					let (_, frame) = self.pending.datagram(group);
+ 					if buf.len() + frame > max_buf_size {
+@@ -1065,6 +1101,10 @@
+ 		}
+ 
+ 		self.pending.restore();
++		for index in deferred_sources {
++			let source = self.sources.as_mut().unwrap().entries.get_mut(&index).unwrap();
++			self.pending.push_source(index, &mut source.slot, source.priority);
++		}
+ 		datagrams
+ 	}
+ 
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -41,7 +41,7 @@
+ 
+ /// Why [`connection::Datagrams`] could not send a datagram
+ pub mod datagram {
+-	pub use crate::connection::datagram::Error;
++	pub use crate::connection::datagram::{Error, Source, SourceId};
+ }
+ 
+ pub mod stream;
+--- /dev/null
++++ b/src/tests/datagram_source.rs
+@@ -0,0 +1,241 @@
++use super::*;
++use std::collections::VecDeque;
++
++// Thread-local byte accounting keeps unrelated parallel tests out of each measurement.
++struct CountingAllocator;
++thread_local! { static ALLOCATED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
++#[global_allocator]
++static ALLOCATOR: CountingAllocator = CountingAllocator;
++unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
++	unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
++		let _ = ALLOCATED.try_with(|n| {
++			if let Some(bytes) = n.get() {
++				n.set(Some(bytes + layout.size()));
++			}
++		});
++		unsafe { std::alloc::System.alloc(layout) }
++	}
++	unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
++		unsafe { std::alloc::System.dealloc(ptr, layout) }
++	}
++	unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
++		let _ = ALLOCATED.try_with(|n| {
++			if let Some(bytes) = n.get() {
++				n.set(Some(bytes + size));
++			}
++		});
++		unsafe { std::alloc::System.realloc(ptr, layout, size) }
++	}
++}
++
++pub(crate) fn allocated(operation: impl FnOnce()) -> usize {
++	ALLOCATED.with(|n| n.set(Some(0)));
++	operation();
++	ALLOCATED.with(|n| n.replace(None).unwrap())
++}
++
++struct Source {
++	queue: Arc<Mutex<VecDeque<Bytes>>>,
++	calls: Arc<AtomicU64>,
++	dropped: Arc<AtomicU64>,
++}
++
++impl datagram::Source for Source {
++	fn next_datagram(&mut self, max: usize) -> Option<Bytes> {
++		assert!(max > 1000);
++		self.calls.fetch_add(1, Ordering::Relaxed);
++		self.queue.lock().unwrap().pop_front()
++	}
++}
++
++impl Drop for Source {
++	fn drop(&mut self) {
++		self.dropped.fetch_add(1, Ordering::Relaxed);
++	}
++}
++
++fn new_source() -> Source {
++	Source {
++		queue: Default::default(),
++		calls: Default::default(),
++		dropped: Default::default(),
++	}
++}
++
++#[test]
++fn lazy_idle_notify_cancel_and_close() {
++	let mut pair = Pair::default();
++	let (client, server) = pair.connect();
++	let source = new_source();
++	let queue = source.queue.clone();
++	let calls = source.calls.clone();
++	let dropped = source.dropped.clone();
++	let id = pair
++		.client_datagrams(client)
++		.add_source(Box::new(source), Default::default())
++		.unwrap();
++	assert_eq!(calls.load(Ordering::Relaxed), 0, "registration must not pull");
++	pair.drive();
++	assert_eq!(calls.load(Ordering::Relaxed), 1);
++	for _ in 0..3 {
++		pair.drive();
++	}
++	assert_eq!(calls.load(Ordering::Relaxed), 1, "idle source must sleep");
++	queue.lock().unwrap().push_back(Bytes::from_static(b"first"));
++	pair.client_datagrams(client).notify_source(id);
++	pair.client_datagrams(client).notify_source(id);
++	pair.drive();
++	assert_eq!(pair.server_datagrams(server).recv().unwrap(), b"first"[..]);
++	assert_eq!(calls.load(Ordering::Relaxed), 3, "one payload plus one idle poll");
++	queue.lock().unwrap().push_back(Bytes::from_static(b"cancelled"));
++	pair.client_datagrams(client).notify_source(id);
++	pair.client_datagrams(client).remove_source(id);
++	pair.client_datagrams(client).notify_source(id);
++	pair.drive();
++	assert!(pair.server_datagrams(server).recv().is_none());
++	assert_eq!(dropped.load(Ordering::Relaxed), 1);
++
++	let source = new_source();
++	let dropped = source.dropped.clone();
++	pair.client_datagrams(client)
++		.add_source(Box::new(source), Default::default())
++		.unwrap();
++	let now = pair.time;
++	pair.client_conn_mut(client).close(now, 0u32.into(), String::new());
++	assert_eq!(dropped.load(Ordering::Relaxed), 1, "close releases application state");
++}
++
++#[test]
++fn pull_stops_at_congestion_window_and_resumes_without_losing_payloads() {
++	let mut pair = Pair::default();
++	let (client, server) = pair.connect();
++	let source = new_source();
++	let calls = source.calls.clone();
++	let queue = source.queue.clone();
++	for sequence in 0..40u8 {
++		queue.lock().unwrap().push_back(Bytes::from(vec![sequence; 1000]));
++	}
++	let id = pair
++		.server_datagrams(server)
++		.add_source(Box::new(source), Default::default())
++		.unwrap();
++	pair.drive_server();
++	let first = calls.load(Ordering::Relaxed);
++	assert!(
++		first > 0 && first < 40,
++		"pulls must be bounded by real send credit: {first}"
++	);
++	pair.drive_server();
++	assert_eq!(
++		calls.load(Ordering::Relaxed),
++		first,
++		"no more pulls without ACKs or pacing progress"
++	);
++	pair.drive();
++	let mut received = Vec::new();
++	while let Some(payload) = pair.client_datagrams(client).recv() {
++		assert_eq!(payload, Bytes::from(vec![received.len() as u8; 1000]));
++		received.push(payload);
++	}
++	assert_eq!(received.len(), 40, "packet-tail deferral must preserve every datagram");
++	assert_eq!(calls.load(Ordering::Relaxed), 41);
++	pair.server_datagrams(server).remove_source(id);
++}
++
++#[test]
++fn source_obeys_send_group_priority() {
++	let mut pair = Pair::default();
++	let (client, server) = pair.connect();
++	let source = new_source();
++	let calls = source.calls.clone();
++	source
++		.queue
++		.lock()
++		.unwrap()
++		.push_back(Bytes::from_static(b"after-stream"));
++	let conn = pair.server_conn_mut(server);
++	let high = conn.send_groups().open(1);
++	let low = conn.send_groups().open(0);
++	let stream = conn
++		.streams()
++		.open(
++			Dir::Uni,
++			send::Options {
++				group: Some(&high),
++				priority: 0,
++			},
++		)
++		.unwrap();
++	conn.send_stream(stream).write(&mut &[0; 256 * 1024][..]).unwrap();
++	let id = conn
++		.datagrams()
++		.add_source(
++			Box::new(source),
++			send::Options {
++				group: Some(&low),
++				priority: 0,
++			},
++		)
++		.unwrap();
++	// A source holds its scheduler membership after the external group handle is released.
++	conn.send_groups().close(low);
++	pair.drive_server();
++	assert_eq!(calls.load(Ordering::Relaxed), 0);
++	pair.drive();
++	assert_eq!(pair.client_datagrams(client).recv().unwrap(), b"after-stream"[..]);
++	pair.server_datagrams(server).remove_source(id);
++}
++
++#[test]
++fn oversized_callback_result_sleeps_instead_of_spinning() {
++	let mut pair = Pair::default();
++	let (client, server) = pair.connect();
++	let source = new_source();
++	source.queue.lock().unwrap().push_back(Bytes::from(vec![1; 65536]));
++	let calls = source.calls.clone();
++	pair.client_datagrams(client)
++		.add_source(Box::new(source), Default::default())
++		.unwrap();
++	pair.drive();
++	pair.drive();
++	assert_eq!(calls.load(Ordering::Relaxed), 1);
++	assert!(pair.server_datagrams(server).recv().is_none());
++}
++
++#[test]
++fn equal_groups_share_the_first_flight() {
++	let mut pair = Pair::default();
++	let (client, server) = pair.connect();
++	for label in [1u8, 2] {
++		let source = new_source();
++		for _ in 0..40 {
++			source.queue.lock().unwrap().push_back(Bytes::from(vec![label; 1000]));
++		}
++		let conn = pair.server_conn_mut(server);
++		let group = conn.send_groups().open(0);
++		conn.datagrams()
++			.add_source(
++				Box::new(source),
++				send::Options {
++					group: Some(&group),
++					priority: 0,
++				},
++			)
++			.unwrap();
++		conn.send_groups().close(group);
++	}
++	pair.drive_server();
++	pair.drive_client();
++	let mut counts = [0i32; 2];
++	while let Some(payload) = pair.client_datagrams(client).recv() {
++		counts[usize::from(payload[0] - 1)] += 1;
++	}
++	assert!(
++		counts.iter().all(|&n| n > 0),
++		"both equal groups must progress: {counts:?}"
++	);
++	assert!(
++		(counts[0] - counts[1]).abs() <= 2,
++		"one quantum of fairness error: {counts:?}"
++	);
++}
+--- a/src/tests/mod.rs
++++ b/src/tests/mod.rs
+@@ -42,6 +42,7 @@
+ 
+ mod acked;
+ mod characterize;
++pub(crate) mod datagram_source;
+ mod endpoint_paths;
+ mod keep_alive;
+ mod probe;

@@ -66,6 +66,8 @@ if (moqEnabled) {
         val native = rootProject.file("moq/native")
         val cargoTarget = layout.buildDirectory.dir("intermediates/moq-cargo")
         inputs.files(native.resolve("Cargo.toml"), native.resolve("Cargo.lock"), native.resolve("src"))
+        inputs.files(rootProject.file("moq/build-android.sh"),
+            rootProject.file("moq/prepare-deps.py"), rootProject.file("moq/patches"))
         val output = moqJni.map { it.file("arm64-v8a/libai_control_moq.so") }
         outputs.file(output)
         workingDir(native)

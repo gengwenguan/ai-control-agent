@@ -345,7 +345,7 @@ async fn run_control(
                 }
                 packet = audio_frames.recv(), if audio_demand.as_ref().is_some_and(|d| d.wanted()) => {
                     if let Ok(packet) = packet {
-                        let _ = publication.audio.as_mut().unwrap().write_frame(packet);
+                        let _ = publication.audio.as_mut().unwrap().write_frame(packet.frame);
                     }
                 }
                 _ = tick.tick(), if allow_video => {

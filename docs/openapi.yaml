@@ -516,6 +516,15 @@ paths:
         command. Datagram video does not use videoConsumed or the stream
         consumption window. Datagram audio uses one Opus packet per object
         with the same envelope as `audio` and a Group ID equal to timestampUs.
+        The direct native publisher produces payloads on QUIC send opportunities.
+        Its video queue is bounded to 16 AUs / 512 KiB; AUs aged 250 ms since
+        native ingestion are skipped, together with dependent deltas until a
+        fresh IDR. A newer retained IDR may supersede an unfinished older GOP.
+        Audio is bounded to 8 packets with a 120 ms native-ingestion age limit.
+        Queues are cleared on media switches and subscription cancellation;
+        video frame IDs are never reused within a publication. These limits
+        do not assert end-to-end latency or successful display. No per-frame
+        media ACK is added. Hub room media continues to use reliable tracks.
         The Catalog's control extension names a session-specific commands
         namespace, controlSessionId and commands/results tracks. Commands
         carry instanceId, controlSessionId, seq (starting at one), and a

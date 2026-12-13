@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 anyhow = "1"
 bytes = "1"
 flume = "0.12"
+kio = "=0.7.2"
 moq-msf = "=0.22.0"
 moq-net = { version = "=0.22.0", features = ["async"] }
 moq-tokio = { version = "=0.22.0", default-features = false }
@@ -20,6 +21,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 url = "2"
+
+[patch.crates-io]
+moq-net = { path = "../.deps/moq-net" }
+moq-tokio = { path = "../.deps/moq-tokio" }
+kuic = { path = "../.deps/kuic" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_log-sys = "0.2"

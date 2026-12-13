@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+python3 "$(dirname "$0")/prepare-deps.py"
 
 case "$(uname -s)" in
     Darwin) host=darwin-x86_64 ;;
