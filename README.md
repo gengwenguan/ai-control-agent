@@ -4,7 +4,7 @@
 
 项目提供截图、控件读取、应用启动、文字输入、点击、滑动、持续拖动和电视方向键，
 并在设备上提供 Web 控制页面及带实时能力信息的 AI 操作指南。
-当前 APK 版本为 **0.1.44**；版本配置见 [app/build.gradle.kts](app/build.gradle.kts)。
+APK 版本以 [app/build.gradle.kts](app/build.gradle.kts) 的 `versionName` 为准。
 手机可在“可选增强 → 域名与 HTTPS”填写 Hub HTTPS 地址、专用证书管理 Token、
 子域名标签，自动注册和续期，并提供 HTTPS 9443。接入方式见
 [手机首次部署](docs/phone-setup.md#域名与-https)。

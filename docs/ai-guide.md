@@ -32,7 +32,9 @@
 `runtime.https.active` 只表示本机监听和证书就绪，外部访问仍需实际验证。
 证书配置、Token、CSR 和私钥只由手机本地设置管理，不从远控 API 读取或修改。
 
-MoQ 手机版 0.1.84 起还可加入 Hub 远控房间。若给的是 **Hub 地址、房间 ID 和控制端令牌**，
+### 通过 Hub 中继
+
+MoQ 手机版 0.1.84 起可加入 Hub 远控房间。若给的是 **Hub 地址、房间 ID 和控制端令牌**，
 请对 Hub 调用 `/api/v1/remote-control/rooms/{roomId}/status`、`/screen/latest.jpg`、
 `/actions/tap`（后两个路径接在同一房间前缀下），并发送 `Authorization: Bearer <控制端令牌>`。
 先确认 `connected`，再从截图的 `X-Frame-Metadata` 读取 `instanceId` 和 `frameId`，
@@ -43,6 +45,10 @@ MoQ 手机版 0.1.84 起还可加入 Hub 远控房间。若给的是 **Hub 地�
 `https://hub.example.com:8443/phone-control?room=phone-01#token=<控制端令牌>`。
 它直接打开专用远控页，无需管理员登录。AI 使用 HTTP 接口时应读取房间与片段中的
 控制端令牌，再将令牌放入 Bearer 请求头；不要把完整链接当作状态 API。
+Hub 0.6.4 起，优先读取房间的 `/guide` 和 `/openapi.yaml`（或 `/openapi.json`）。
+`/status` 返回 `apiBase`、`guideUrl`、`openapiUrl`，均相对于实际访问的 Hub HTTPS 源站。
+远控网页可通过「更多 → 帮助 → 复制 AI 接入信息」取得地址和控制端令牌。
+指南和契约只列本房间支持的接口，当前系统权限以实际调用结果为准。
 手机 0.1.87 配合 Hub 0.6.5 起，中继还支持 `/actions/swipe` 和 `/actions/global`。
 先检查 `swipeSupported`、`globalActionsSupported`；滑动传所见帧引用、归一化
 `from` / `to` 和 `durationMs`（50–5000，默认 300），系统按键传当前 `instanceId`
@@ -52,6 +58,11 @@ MoQ 手机版 0.1.84 起还可加入 Hub 远控房间。若给的是 **Hub 地�
 网页随之显示手机采样到浏览器绘制的延时估值。它不计输入响应，截图模式不测延时。
 新版 Hub 网页的持续拖动使用独立的 MoQ 控制通道；房间状态中的
 `dragDatagramSupported` 表示手机支持这条通道。AI 仍使用房间指南中的 HTTPS 滑动接口。
+手机 0.1.91 配合 Hub 0.6.11，房间声明 `mediaDatagramSupported` 时，网页可在
+「更多 → 设置 → 音视频传输」选择「MoQ Datagram（实验）」。Hub 按媒体分片原样转发，
+同一观看连接优先发送音频，播放失败时回退 HTTPS。两跳暂不补发媒体。
+
+### API 客户端要求
 
 AI 的运行环境需要有可访问该手机地址的 HTTP GET/POST 工具。
 截图判断还需要下载并查看图片的能力。只会阅读网页、无法发 POST 的 AI
@@ -113,9 +124,7 @@ Catalog 声明 `control.mediaSwitch` 时，MoQ 切换复用原会话与订阅，
 组帧或补齐缺口；关闭时仍是 100 ms。网页最多保留最近 6 个帧号。音频优先发新包，不补发。
 直连发布端按 QUIC 发送机会生成分片，积压或过期的视频从新 IDR 恢复，
 过期音频直接丢弃；Datagram 不增加逐帧音视频 ACK。该档仍标为实验功能，
-发送队列清空不代表画面已在浏览器显示。新版 Hub 房间可另选媒体 Datagram；
-以房间的 `mediaDatagramSupported` 为准。Hub 按分片原样转发、单连接音频优先，
-两跳暂不补发媒体；直连补发开关不作用于 Hub。
+发送队列清空不代表画面已在浏览器显示。直连补发开关不作用于 Hub。
 被控画面或观看端转为横屏时，带触摸能力的浏览器自动进入专注模式。
 被控画面横屏、网页仍为竖屏时，自动旋转 90° 并等比放大；观看端横屏后按正常方向显示。
 点击、滑动和多指拖动按展示方向反算为源画面坐标。短暂断帧保持最后画面比例和方向。
