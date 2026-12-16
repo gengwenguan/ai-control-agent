@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU8;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ struct State {
 pub struct MediaDatagrams {
     state: kio::Shared<State>,
     need_key: Arc<AtomicBool>,
+    repair_enabled: Arc<AtomicBool>,
+    repairs: Arc<AtomicU64>,
     video: bool,
     pub options: datagram::SourceOptions,
 }
@@ -63,6 +65,8 @@ impl MediaDatagrams {
         Self {
             state: kio::Shared::default(),
             need_key: Arc::new(AtomicBool::new(false)),
+            repair_enabled: Arc::new(AtomicBool::new(repair)),
+            repairs: Default::default(),
             video,
             options: datagram::SourceOptions {
                 fresh_rank: if video { 32 } else { 90 },
@@ -82,6 +86,11 @@ impl MediaDatagrams {
     pub fn needs_key(&self) -> bool {
         self.need_key.load(Ordering::Relaxed)
     }
+
+    pub fn allow_repair(&self, enabled: bool) {
+        self.repair_enabled.store(enabled, Ordering::Relaxed);
+    }
+    pub fn repairs(&self) -> u64 {self.repairs.load(Ordering::Relaxed)}
 
     pub fn clear(&self) {
         let mut state = self.state.lock();
@@ -199,6 +208,7 @@ impl datagram::Source for Reader {
 
 impl Reader {
     fn repair_at(&mut self, id: u64, max: usize, now: Instant) -> Option<datagram::Datagram> {
+        if !self.source.repair_enabled.load(Ordering::Relaxed) { return None; }
         let policy = self.source.options.repair?;
         let frame_id = u32::try_from(id >> 16).ok()?;
         let part = id as u16;
@@ -228,6 +238,7 @@ impl Reader {
         drop(state);
         let datagram = Self::fragment(&frame, part, max)?;
         *self.retries.entry(id).or_default() += 1;
+        self.source.repairs.fetch_add(1,Ordering::Relaxed);
         Some(datagram)
     }
 

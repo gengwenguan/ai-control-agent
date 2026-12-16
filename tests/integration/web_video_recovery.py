@@ -242,19 +242,21 @@ class WebVideoRecoveryTest(unittest.TestCase):
         self.assertEqual("当前使用 MoQ 可靠流", self.page.locator("#moqMediaStatus").text_content())
         self.assertEqual("stream", self.page.evaluate("localStorage.getItem('phone-control-moq-media-transport')"))
 
-    def test_datagram_repair_opt_in_is_per_connection_and_initially_off(self):
+    def test_datagram_repair_defaults_on_after_hot_switch_and_can_be_disabled(self):
         self.start_moq(hot_switch=True)
         web_restart.select_setting(self.page, "#moqMediaTransport", "datagram")
+        self.page.wait_for_function("""()=>document.querySelector('#moqMediaStatus').textContent==='当前使用 MoQ Datagram'""")
+        self.assertEqual(["1"], self.page.evaluate("moqFixture.sessions.map(s=>s.repair)"))
         self.page.locator("#openPanel").click()
         toggle = self.page.locator("#moqRepair")
-        self.assertFalse(toggle.is_checked())
-        for checked in (True, False):
+        self.assertTrue(toggle.is_checked())
+        for checked in (False, True):
             toggle.set_checked(checked)
             self.page.wait_for_function(
                 """expected => moqFixture.sessions.at(-1).repair===expected &&
                     moqFixture.sessions.at(-2)?.stopped && !document.querySelector('#screenVideo').hidden""",
                 arg="1" if checked else None)
-        self.assertEqual([None, "1", None], self.page.evaluate("moqFixture.sessions.map(s=>s.repair)"))
+        self.assertEqual(["1", None, "1"], self.page.evaluate("moqFixture.sessions.map(s=>s.repair)"))
 
     def test_moq_media_switch_keeps_picture_and_control_on_the_original_session(self):
         self.start_moq(hot_switch=True)
@@ -281,6 +283,7 @@ class WebVideoRecoveryTest(unittest.TestCase):
         self.recover(1)
         self.start_moq()
         self.assertEqual("datagram", self.page.evaluate("moqFixture.sessions[0].mediaTransport"))
+        self.assertEqual("1", self.page.evaluate("moqFixture.sessions[0].repair"))
         self.page.evaluate("moqFixture.sessions[0].fail('Datagram 不可用',false)")
         self.recover(2)
 

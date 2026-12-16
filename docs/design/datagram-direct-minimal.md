@@ -1,6 +1,6 @@
 # 手机直连 Datagram：简化实现方案
 
-状态：已接入手机直连浏览器，补发默认关闭。仍用一条 QUIC 连接，每个 Datagram 订阅一个 `source`，回调实现共用。当前手机发布一路视频和可选的一路音频；副视频 rank 仅用于说明和测试。Hub 可复用逐包发送与排序，但不启用这里的补发配置，见[Hub 转发](datagram-hub-relay.md)。
+状态：手机直连网页在受支持设备上默认开启 Datagram 视频补发，可手动关闭；协议仍由连接请求显式启用。仍用一条 QUIC 连接，每个 Datagram 订阅一个 `source`，回调实现共用。当前手机发布一路视频和可选的一路音频；副视频 rank 仅用于说明和测试。Hub 模式单独启用同样的有界视频补发，见[Hub 转发](datagram-hub-relay.md)。
 
 首版只保留 **新包 rank、可选的每轨补发配置、一个取包回调、一个连接级补发额度**。新包和补发各有一个 rank，已经能表达媒体类别和轨道顺序，不再单独设置 `track_priority`。
 
@@ -75,7 +75,7 @@ QUIC 只比较当前候选的 **rank**，数值大的先发，数值相同的源
 实际入口分两层：[手机发布端](../../moq/native/src/lib.rs)把 Reader 工厂和策略绑到轨上；网页订阅成功后，[WebTransport 适配层](../../moq/patches/moq-tokio.patch)再注册连接上的具体回调。关闭补发的音频仍参加跨轨排序。
 
 ```rust
-let datagram_video = media_datagrams::MediaDatagrams::configured(true, direct && repair);
+let datagram_video = media_datagrams::MediaDatagrams::configured(true, repair);
 let datagram_audio = media_datagrams::MediaDatagrams::new(false);
 if let Some(track) = video_datagrams.as_mut() {
     track.set_scheduled_source(Arc::new(datagram_video.clone()), datagram_video.options)?;
@@ -114,7 +114,7 @@ self.poll_at(waiter, max_size, Instant::now())
 2. **判丢**：沿用 QUIC 的判丢事件，向对应源加入有界的补发候选。轮到该源时传 `Some(id)`。应用用现有分片 ID 找到原帧和片号，返回原始字节；本次补发使用新的 QUIC 包号。
 3. **确认和清理**：只要旧包或补发包有一份被 ACK，就撤掉还未交付的补发提示，后续旧判丢不能把它重新加入。ACK 不回调应用。应用缓存按帧龄、容量和 GOP 管理；退订、换轨或换 GOP 使旧候选失效。底层跟踪有时间和容量上限，超限不影响新包正常发送。
 
-IDR 和 P 帧都可以补片。`max_retries` 是**每轨配置、每片计数**：当前实验设 **3 次，不含首发**；只有 `Reader` 实际交出合法补片才计数，收到提示不计。`max_age` 是帧从进入发送缓存算起的 **200 ms**。若任一上限已达到，或原数据已淘汰、依赖链已放弃或新关键帧已接管，`Reader` 返回 `None`，不凑满次数。[发送端](../../moq/native/src/media_datagrams.rs)仍检查原有 250 ms 视频帧龄上限。[浏览器](../../moq/web/video-datagrams.mjs)开启补发时从发现缺片或缺口起最多等 **200 ms**，普通 Datagram 仍是 **100 ms**。最多保留最近 6 个帧号；任一端都不因补发而续期。
+IDR 和 P 帧都可以补片。`max_retries` 是**每轨配置、每片计数**：当前实验设 **3 次，不含首发**；只有 `Reader` 实际交出合法补片才计数，收到提示不计。`max_age` 是帧从进入发送缓存算起的 **200 ms**。若任一上限已达到，或原数据已淘汰、依赖链已放弃或新关键帧已接管，`Reader` 返回 `None`，不凑满次数。[发送端](../../moq/native/src/media_datagrams.rs)仍检查原有 250 ms 视频帧龄上限。[浏览器](../../moq/web/video-datagrams.mjs)开启补发时从发现缺片或缺口起最多等 **200 ms**，普通 Datagram 仍是 **100 ms**。开启补发时最多保留最近 16 个帧号，关闭时为 6 个；单帧上限 256 KiB，补发模式缓存载荷上界 4 MiB。帧数窗与时间窗独立，避免高帧率和网络突发提前淘汰有效补片；任一端都不因补发而续期。
 
 每发 4 字节新视频积累 1 字节补发额度，按实际 QUIC DATAGRAM 帧字节计；冷启动及桶上限为 4 个路径大小的数据报。未开启跟踪的音频不增加额度。每连接最多保留 1,024 个包号、每包最多跟踪 64 片、每源最多排队 64 个提示；超过 1 秒的历史在后续取包、装包或处理丢失时清理。超限时放弃补片，新数据仍可发送。
 

@@ -127,6 +127,7 @@ internal class MoqHubController(
                 "video" -> if (peer == id) videoWanted = event.getBoolean("active")
                 "audio" -> if (peer == id) audioWanted = event.getBoolean("active")
                 "keyFrame" -> videoSource?.requestKeyFrame()
+                "hubVideoRate" -> if (peer == id) videoQueue?.setRelayBitrate(event.getInt("bps"))
                 "closed" -> if (peer == id) releasePeer()
             }
         }

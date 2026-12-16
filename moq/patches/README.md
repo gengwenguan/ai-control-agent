@@ -37,7 +37,7 @@ headers. Application video retains the existing 1,000-byte packet / 17-byte head
 deferral after construction; packets already handed to transport cannot be revoked.
 The native relay also pulls from its bounded incoming packet ring, but that ring
 has no application GOP semantics. Direct and Hub room media both support
-Datagram tracks on demand. Hub upstream media uses ranked sources without repair;
+Datagram tracks on demand. Hub upstream video uses ranked sources with bounded repair;
 reliable viewers can remain active alongside Datagram viewers.
 
 QUIC ACK/congestion control remain active. This adds no media ACK, credit or

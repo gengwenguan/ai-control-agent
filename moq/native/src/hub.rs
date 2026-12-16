@@ -115,6 +115,27 @@ async fn reconnect(config: HubConfig, instance: &str, audio: bool, state: &Share
     }
 }
 
+fn room_publication(room: &str, id: &str, audio: bool) -> Result<Publication> {
+    Publication::with_repair(
+        &format!("remote/{room}/device"),
+        Some(ControlCatalog {
+            control_session_id: id.into(),
+            commands_namespace: format!("remote/{room}/control/{id}"),
+            commands_track: COMMANDS.into(),
+            results_track: RESULTS.into(),
+            video_feedback_track: String::new(),
+            drag_move_track: Some(DRAG_MOVES.into()),
+            drag_move_action_anchor: true,
+            media_switch: false,
+            snapshot_track: Some(SCREENSHOTS.into()),
+            actions: Some(ACTIONS.iter().copied().chain(["evaluationRepair","adaptiveVideoBitrate"]).map(String::from).collect()),
+            video_clock: Some(true),
+        }),
+        audio,
+        true,
+    )
+}
+
 async fn connect(
     config: &HubConfig,
     id: &str,
@@ -123,23 +144,7 @@ async fn connect(
     state: &Shared,
 ) -> &'static str {
     let commands_namespace = format!("remote/{}/control/{id}", config.room);
-    let Ok(mut publication) = Publication::new(
-        &format!("remote/{}/device", config.room),
-        Some(ControlCatalog {
-            control_session_id: id.into(),
-            commands_namespace: commands_namespace.clone(),
-            commands_track: COMMANDS.into(),
-            results_track: RESULTS.into(),
-            video_feedback_track: String::new(),
-            drag_move_track: Some(DRAG_MOVES.into()),
-            drag_move_action_anchor: true,
-            media_switch: false,
-            snapshot_track: Some(SCREENSHOTS.into()),
-            actions: Some(ACTIONS.iter().map(|name| (*name).into()).collect()),
-            video_clock: Some(true),
-        }),
-        audio,
-    ) else {
+    let Ok(mut publication) = room_publication(&config.room, id, audio) else {
         return "room_failed";
     };
     let incoming = moq_tokio::origin::spawn();
@@ -229,6 +234,7 @@ async fn run_control(
         let mut audio_frames = state.audio.subscribe();
         // Android acknowledges a capture request separately from track demand.
         let mut video_ready = false;
+        let mut pending_video_rate = None;
         let mut waiting_for_stream_key = false;
         let mut action_seq = 0;
         let mut move_seq = 0;
@@ -240,6 +246,19 @@ async fn run_control(
                     ensure!(command.control_session_id == id && command.instance_id == instance, CloseReason::InvalidCommand);
                     match command.message {
                         Command::Action { request_id, path, body } => {
+                            if path == "/internal/evaluation/video-repair" {
+                                ensure!(body["requestId"].as_str()==Some(&request_id)
+                                    && body["instanceId"].as_str()==Some(instance), CloseReason::InvalidCommand);
+                                if let Some(enabled)=body.get("enabled"){
+                                    publication.datagram_video.allow_repair(enabled.as_bool().context("invalid evaluation repair setting")?);
+                                }
+                                let ack=serde_json::to_vec(&serde_json::json!({"type":"result","instanceId":instance,
+                                    "requestId":request_id,"httpStatus":200,"body":{"enabled":body["enabled"],
+                                        "repairs":publication.datagram_video.repairs()}}))?;
+                                results.write_frame(frame::Frame::new(Timestamp::unscaled(result_index),ack))?;
+                                result_index+=1;
+                                continue;
+                            }
                             ensure!(
                                 supported_action(&path)
                                     && body["requestId"].as_str() == Some(&request_id)
@@ -269,6 +288,11 @@ async fn run_control(
                             }
                         }
                         Command::Ping => (),
+                        Command::SetVideoBitrate { bps } => {
+                            if matches!(bps, 180_000 | 260_000 | 420_000 | 700_000) {
+                                pending_video_rate = Some(bps);
+                            }
+                        }
                         Command::RequestVideoKey => {
                             if video_ready && video_datagrams_wanted {
                                 key_frame(state);
@@ -400,6 +424,15 @@ async fn run_control(
                         waiting_for_stream_key = true;
                         key_frame(state);
                     }
+                }
+            }
+            // Rate hints are optional. Coalesce them while Android's event queue
+            // is busy; a rate adjustment must never close the control session.
+            if let Some(requested) = pending_video_rate {
+                let exclusive = video_ready && video_datagrams_wanted && !video_stream_demand.wanted();
+                let bps = if exclusive { requested } else { 700_000 };
+                if notify(Event::HubVideoRate { id: id.into(), bps }).is_ok() {
+                    pending_video_rate = None;
                 }
             }
             // Stop capture only when neither transport still needs it.

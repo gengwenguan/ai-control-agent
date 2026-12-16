@@ -22,8 +22,8 @@ android {
         applicationId = "site.gwghome.aicontrol"
         minSdk = 22
         targetSdk = 35
-        versionCode = 92
-        versionName = "0.1.91"
+        versionCode = 97
+        versionName = "0.1.96"
         buildConfigField("boolean", "MOQ_ENABLED", moqEnabled.toString())
         if (moqEnabled) ndk.abiFilters += "arm64-v8a"
 

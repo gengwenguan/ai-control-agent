@@ -40,7 +40,7 @@ fn main() -> Result<()> {
         };
         if let Ok(event) = server.events.recv_deadline(next) {
             match event {
-                Event::Snapshot { .. } | Event::ClockProbe { .. } | Event::HubStatus { .. } => {
+                Event::Snapshot { .. } | Event::ClockProbe { .. } | Event::HubStatus { .. } | Event::HubVideoRate { .. } => {
                     unreachable!("direct listener")
                 }
                 Event::Opened { id } => {

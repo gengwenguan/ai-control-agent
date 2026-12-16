@@ -107,7 +107,7 @@
     videoAvailable: false,
     moq: null,
     moqMediaPreference: loadMoqMediaTransport(),
-    moqRepair: false,
+    moqRepair: true,
     audioAvailable: false,
     audioReason: "",
     audioError: "",

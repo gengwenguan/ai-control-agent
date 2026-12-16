@@ -386,6 +386,11 @@ fn repair_is_byte_identical_per_fragment_and_has_two_independent_limits() {
         let born = video.state.read().frames.back().unwrap().admitted;
         let a = take(&mut reader, born);
         let b = take(&mut reader, born);
+        video.allow_repair(false);
+        let count=video.repairs();
+        assert!(reader.repair_at(a.timestamp.value(),1000,born).is_none());
+        assert_eq!(video.repairs(),count);
+        video.allow_repair(true);
         assert!(
             reader
                 .repair_at(b.timestamp.value() + 1, 1000, born)
@@ -403,6 +408,7 @@ fn repair_is_byte_identical_per_fragment_and_has_two_independent_limits() {
             );
         }
         assert!(reader.repair_at(a.timestamp.value(), 1000, born).is_none());
+        assert_eq!(video.repairs(),count+3);
         assert_eq!(
             reader
                 .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(199))

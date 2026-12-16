@@ -55,12 +55,14 @@ class ScreenCaptureController(
                     return // Reconfiguration starts the new encoder's render loop.
                 }
                 val encoder = videoEncoder ?: return
+                val target = video.encoderBitrate
+                encoder.updateBitrate(target, startedAt)
                 val sampledAtNanos = System.nanoTime()
                 if (texturePending) {
                     texturePending = false
                     encoder.acquireFrame()
                 }
-                encoder.render(sampledAtNanos)
+                if (encoder.admitPicture(target, startedAt)) encoder.render(sampledAtNanos)
                 if (demand.schedule().mode != "on_demand" &&
                     SystemClock.elapsedRealtime() - lastVideoJpegAt >= frameStore.captureConfig().frameIntervalMs) {
                     encoder.snapshot()?.let { bitmap ->

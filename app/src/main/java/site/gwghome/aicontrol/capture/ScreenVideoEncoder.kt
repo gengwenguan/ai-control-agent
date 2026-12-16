@@ -12,11 +12,14 @@ import android.opengl.GLES20
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.util.Log
 import android.view.Surface
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
+
+private const val RATE_STATS_TAG = "RelayVideoStats"
 
 /** All methods run on the capture thread; a single projection texture serves AVC and AI JPEG. */
 internal class ScreenVideoEncoder(
@@ -32,6 +35,11 @@ internal class ScreenVideoEncoder(
     val height = ((sourceHeight * scale).roundToInt() / 16 * 16).coerceAtLeast(16)
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private var codecStarted = false
+    private val budget = RelayCaptureBudget()
+    private var sampleStart = 0L
+    private var sampleBytes = 0L
+    private var sampleFrames = 0
+    private var sampleSkipped = 0
     private var inputSurface: Surface? = null
     private val egl = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private var eglInitialized = false
@@ -65,6 +73,10 @@ internal class ScreenVideoEncoder(
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                         val data = AvcAccessUnit.annexB(bytes(buffer))
                         check(codecName.isNotEmpty()) { "Missing AVC output configuration" }
+                        val size = data.size + if (key) parameterSets.size else 0
+                        budget.encoded(size, android.os.SystemClock.uptimeMillis())
+                        sampleBytes += size
+                        sampleFrames++
                         onAccessUnit(info.presentationTimeUs, key, codecName,
                             if (key) parameterSets + data else data)
                     }
@@ -97,7 +109,7 @@ internal class ScreenVideoEncoder(
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 700_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, VideoStream.NOMINAL_BITRATE)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
@@ -195,6 +207,42 @@ internal class ScreenVideoEncoder(
                 ((bytes.get(offset + 1).toInt() and 255) shl 8) or (bytes.get(offset + 2).toInt() and 255)
         }
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    private var appliedBitrate = VideoStream.NOMINAL_BITRATE
+    private var rejectedBitrate = 0
+    private var retryAt = 0L
+
+    fun admitPicture(target: Int, nowMs: Long): Boolean {
+        if (sampleStart == 0L) sampleStart = nowMs
+        if (nowMs - sampleStart >= 2_000) {
+            if (Log.isLoggable(RATE_STATS_TAG, Log.DEBUG)) {
+                Log.d(RATE_STATS_TAG, "target=$target actual=${sampleBytes * 8_000 / (nowMs - sampleStart)} frames=$sampleFrames skipped=$sampleSkipped")
+            }
+            sampleStart = nowMs
+            sampleBytes = 0
+            sampleFrames = 0
+            sampleSkipped = 0
+        }
+        val admit = budget.admit(target, nowMs)
+        if (!admit) sampleSkipped++
+        return admit
+    }
+
+    // Runs on the capture thread. An unsupported dynamic parameter must not
+    // terminate MediaProjection, restart the codec or discard a reference frame.
+    fun updateBitrate(bps: Int, nowMs: Long) {
+        if (!codecStarted || bps == appliedBitrate || (bps == rejectedBitrate && nowMs < retryAt)) return
+        try {
+            codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
+            appliedBitrate = bps
+            rejectedBitrate = 0
+            android.util.Log.i("ScreenVideoRate", "encoder target bps=$bps")
+        } catch (_: RuntimeException) {
+            rejectedBitrate = bps
+            retryAt = nowMs + 5_000
+            android.util.Log.w("ScreenVideoRate", "encoder declined target bps=$bps")
+        }
     }
 
     fun requestKeyFrame() {

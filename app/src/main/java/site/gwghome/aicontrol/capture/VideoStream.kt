@@ -23,6 +23,9 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
     private var closed = false
     val active: Boolean get() = synchronized(this) { clients.isNotEmpty() && !closed }
     val subscriberCount: Int get() = synchronized(this) { clients.sumOf { it.viewers } }
+    internal val encoderBitrate: Int get() = synchronized(this) {
+        clients.singleOrNull()?.takeIf { it.viewers == 1 }?.relayBitrate ?: NOMINAL_BITRATE
+    }
     fun requestKeyFrame() = onKeyFrame()
 
     @Synchronized
@@ -54,6 +57,14 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
     }
 
     inner class Subscription internal constructor(internal val disconnect: () -> Unit) : Closeable {
+        internal var relayBitrate: Int = NOMINAL_BITRATE
+            private set
+
+        internal fun setRelayBitrate(bps: Int) = synchronized(this@VideoStream) {
+            if (!closed && (bps == NOMINAL_BITRATE || bps == 420_000 || bps == 260_000 || bps == 180_000)) {
+                relayBitrate = bps
+            }
+        }
         private val queue = ArrayBlockingQueue<VideoFrame>(3)
         private var waitingForKey = true
         private var generation = -1L
@@ -110,8 +121,9 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
         }
     }
 
-    private companion object {
-        const val MAX_VIEWERS = 8
+    companion object {
+        internal const val NOMINAL_BITRATE = 700_000
+        private const val MAX_VIEWERS = 8
     }
 }
 

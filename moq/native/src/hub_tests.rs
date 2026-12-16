@@ -23,17 +23,49 @@ fn relay_actions_accept_only_exact_supported_paths() {
 }
 
 #[tokio::test]
+async fn evaluation_repair_command_is_acknowledged_without_an_android_action() -> Result<()> {
+    let mut publication = room_publication("room", "peer", false)?;
+    let mut observed = publication.results.as_ref().unwrap().subscribe(
+        track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))
+            .with_order(track::Order::Ascending)]),
+    ).ordered();
+    let source=moq_broadcast::Producer::new(Default::default());
+    let mut commands=source.create_track("commands", track::Info::default()).unwrap();
+    let ordered=commands.subscribe(track::Subscription::default().with_ranges([
+        track::Range::from(track::Start::Time(1)).with_order(track::Order::Ascending)])).ordered();
+    let (state,events)=Shared::new();
+    let worker=tokio::spawn(async move{
+        run_control(&mut publication,ordered,None,"peer","phone",&state).await
+    });
+    for (i,choice) in [Some(false),None,Some(true)].into_iter().enumerate(){
+        let seq=(i+1) as u64;
+        let mut body=serde_json::json!({"requestId":seq.to_string(),"instanceId":"phone"});
+        if let Some(enabled)=choice{body["enabled"]=enabled.into();}
+        let cmd=serde_json::json!({"type":"action","seq":seq,"instanceId":"phone","controlSessionId":"peer",
+            "requestId":seq.to_string(),"path":"/internal/evaluation/video-repair","body":body});
+        commands.write_frame(frame::Frame::new(Timestamp::unscaled(seq),serde_json::to_vec(&cmd)?))?;
+        let group=tokio::time::timeout(Duration::from_secs(2),observed.next_item()).await??;
+        let Some(track::Item::Group(mut group))=group else {anyhow::bail!("missing repair response")};
+        let ack:serde_json::Value=serde_json::from_slice(&group.read_frame().await?.unwrap().payload)?;
+        assert_eq!(ack,serde_json::json!({"type":"result","instanceId":"phone","requestId":seq.to_string(),
+            "httpStatus":200,"body":{"enabled":choice,"repairs":0}}));
+    }
+    assert!(!events.try_iter().any(|event|matches!(event,Event::Command{..})));
+    worker.abort();Ok(())
+}
+
+#[tokio::test]
 async fn hub_publishes_datagrams_on_demand_and_keeps_reliable_viewers_active() -> Result<()> {
-    let control: ControlCatalog = serde_json::from_value(serde_json::json!({
-        "controlSessionId":"peer","commandsNamespace":"room/control","commandsTrack":"commands",
-        "resultsTrack":"results","videoFeedbackTrack":"","snapshotTrack":"screenshots"
-    }))?;
-    let mut publication = Publication::new("room/device", Some(control), true)?;
+    let mut publication = room_publication("room", "peer", true)?;
     assert!(publication.video_datagrams.is_some() && publication.audio_datagrams.is_some());
-    assert!(
-        publication.datagram_video.options.repair.is_none(),
-        "Hub upstream repair is not enabled implicitly"
-    );
+    let repair = publication
+        .datagram_video
+        .options
+        .repair
+        .context("room video repair")?;
+    assert_eq!(repair.max_age, Duration::from_millis(200));
+    assert_eq!(repair.max_retries.get(), 3);
+    assert!(publication.datagram_audio.options.repair.is_none());
     let video = publication.video.clone();
     let video_packets = publication.video_datagrams.as_ref().unwrap().clone();
     let audio_packets = publication.audio_datagrams.as_ref().unwrap().clone();

@@ -8,7 +8,8 @@
 电视继续使用原有按需截图，Web 不提供手机直连的 MoQ 音视频 Datagram 或视频丢包补发选项。
 手机直连 Datagram 的发送回调与帧/GOP 过期丢弃策略不适用于电视；
 电视的截图与控制协议保持原样。
-新版 Hub 的媒体分片转发同样只用于手机房间，电视不声明这些媒体轨道。
+Hub 的媒体分片转发和视频补发同样只用于手机房间，电视不声明这些媒体轨道。
+手机房间的 Datagram 弱网自适应码率不改变电视截图或控制协议。
 本版播放声音（WSS 或 MoQ）也仅支持 Android 10+ 手机的录屏路径；TV APK 与独立 TV Shell
 均不启用该入口，不能用电视截图授权代替手机音频与录屏授权。
 画面左上角的半透明指标显示实际绘制 FPS 和近 3 秒接收媒体码率，
@@ -47,6 +48,8 @@ Web 主页面保留方向与确认；“页面控件”一键打开更多设置�
 手机的 HTTPS Web 通过 `/api/v1/control` WSS 或 MoQ 控制轨道发送动作，并与 HTTP 共用校验和去重。
 电视不启用 MoQ，`status.moq.available` 为 `false`；旧 APK 可能没有 `moq` 字段。
 Hub 远控房间的主动接入仅面向 MoQ 手机 APK；电视及独立 TV Shell 继续使用本指南的直连接口。
+Hub 弱网评测专用房间同样只用于手机，不会改动电视网络。
+Hub 观看会话的动态媒体目录同样仅用于手机房间，不是 TV 直连的媒体入口。
 Hub 网页通过 `drag-moves` 传输的持续拖动也仅用于这种手机房间。
 新版 `status.app` 提供服务代码版本，`status.diagnostics.web` 提供诊断查询入口。
 `GET /api/v1/diagnostics/web?sessionId=<诊断编号>` 返回近期 Web 日志及关联 MoQ 关闭记录；

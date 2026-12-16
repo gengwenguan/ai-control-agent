@@ -72,6 +72,7 @@ pub enum Event {
         active: bool,
     },
     KeyFrame,
+    HubVideoRate { id: String, bps: u32 },
     Closed {
         id: String,
         reason: CloseReason,
@@ -559,7 +560,7 @@ async fn peer(
                                 notify(Event::Command { id: id.into(), message: format!("clock:{clock}") })?;
                             }
                             Command::Ping => (),
-                            Command::Snapshot => bail!(CloseReason::InvalidCommand),
+                            Command::Snapshot | Command::SetVideoBitrate { .. } => bail!(CloseReason::InvalidCommand),
                         }
                     },
                     reply = replies.recv() => match reply.context("control worker closed")? {
@@ -900,6 +901,7 @@ enum Command {
         timestamp_us: String,
     },
     RequestVideoKey,
+    SetVideoBitrate { bps: u32 },
     SetMediaTransport {
         transport: MediaTransport,
         request_id: Option<u32>,

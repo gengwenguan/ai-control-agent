@@ -9,6 +9,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoStreamTest {
+    @Test
+    fun relayRateCannotLowerOtherLocalViewersOrOutliveItsSubscription() {
+        VideoStream({}, {}).use { stream ->
+            val relay = stream.subscribe {}
+            relay.setRelayBitrate(260_000)
+            assertEquals(260_000, stream.encoderBitrate)
+            relay.setRelayBitrate(-1)
+            assertEquals(260_000, stream.encoderBitrate)
+            stream.subscribe {}.use { assertEquals(700_000, stream.encoderBitrate) }
+            assertEquals(260_000, stream.encoderBitrate)
+            relay.setViewers(2)
+            assertEquals(700_000, stream.encoderBitrate)
+            relay.close()
+            relay.setRelayBitrate(180_000)
+            stream.subscribe {}.use { assertEquals(700_000, stream.encoderBitrate) }
+        }
+    }
     private fun frame(timestamp: Long, key: Boolean = false, generation: Long = 1) =
         VideoFrame(generation, generation, 1080, 1920, 720, 1280, "avc1.42e01f",
             timestamp, key, byteArrayOf(0, 0, 0, 1, if (key) 0x65 else 0x41))

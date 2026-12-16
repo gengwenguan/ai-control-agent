@@ -21,6 +21,8 @@ info:
     management credentials authenticate the client to camera-hub only; neither
     control listener provides caller authentication. Shell/TV HTTPS is unavailable.
     MoQ phone APKs from 0.1.84 can opt into a camera-hub remote-control room.
+    Weak-network evaluation is a Hub room API, not a phone HTTP endpoint.
+    Phone 0.1.94 can acknowledge per-run upstream video Datagram repair settings and counters.
     From 0.1.88 with Hub 0.6.6, supported rooms also expose video clock probes on
     the Hub room API. They use the phone's video timestamp clock; screenshots
     and the direct device endpoints are unaffected.
@@ -442,6 +444,10 @@ paths:
         These are queue budgets, not a guaranteed end-to-end latency.
         At most 8 WSS and MoQ viewers in total share one encoder. The last viewer leaving
         stops encoding without revoking recording permission.
+        A sole relay Datagram viewer may negotiate adaptive encoder bitrate (180–700 kbps)
+        with a compatible Hub. Additional local video subscriptions retain the nominal bitrate.
+        At reduced relay rates the phone can also skip source samples before AVC encoding;
+        already-encoded reference frames are not discarded by this budget.
         Each binary WebSocket message contains one complete access unit:
         uint32 big-endian JSON-header byte length, UTF-8 JSON header, Annex B H.264.
         Header: type=frame, version=1, instanceId, generation, screenEpoch,
@@ -483,6 +489,8 @@ paths:
         MoQ SETUP, not in the query string. The WebTransport CONNECT uses the
         path in status.moq.url over UDP 9443, with normal CA validation and MoQ
         Transport draft-22 only. UDP reachability is independent of TCP HTTPS.
+        This is the direct phone listener. Hub-mediated viewers use the Hub
+        room's media ticket and its separate room-media Catalog.
 
         Subscribe to `catalog` in status.moq.namespace. The MSF Catalog gives
         the private H.264 packaging ai-control.screen.v1 and a microsecond
@@ -498,15 +506,17 @@ paths:
         available, `audio-datagram` (ai-control.audio.v1) in the same Catalog.
         If status.moq.videoDatagramRepair is true, the client may append
         `?videoRepair=1` to the WebTransport CONNECT URL to opt into selective
-        video repair for that connection. Omit it for the default, no repair.
+        video repair for that connection. Omit it at the protocol level to
+        disable repair. The built-in direct viewer sends it by default on
+        capable devices, including when preparing for a later switch to Datagram.
         This option does not select Datagram mode. Retries preserve the original
         Group ID and bytes. A video fragment may be retried up to three times,
         excluding the original, and only before the source frame has spent 200 ms
         in the send cache. The built-in browser waits up to 200 ms when opted in
         and 100 ms otherwise, subject to its six-frame window. Audio is not retried.
         Admission tickets still use SETUP.
-        Hub room publications also advertise the Datagram media tracks on new
-        phone builds, but do not enable this direct-session repair option.
+        Hub rooms use a separate transport. Phone 0.1.92 and Hub 0.6.12
+        enable per-hop video Datagram repair there, without this query option.
         The Hub selects tracks on demand; mixed reliable/Datagram viewers
         require both copies of encoded media on the phone-to-Hub hop.
         When Catalog control.mediaSwitch is true, subscribe to both video

@@ -113,6 +113,24 @@ pub struct CatalogExtension {
     pub timescale: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control: Option<ControlCatalog>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub media: Vec<MediaBinding>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaBinding {
+    name: String,
+    source_id: String,
+    transport: MediaTransport,
+    primary: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum MediaTransport {
+    Stream,
+    Datagram,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -253,7 +271,6 @@ impl Publication {
                 .create_datagrams(name, datagram::Info::default())
                 .with_context(|| format!("create {name} track"))
         };
-        let direct = control.is_some() && snapshots.is_none();
         let mut video_datagrams = control
             .is_some()
             .then(|| live_datagrams(VIDEO_DATAGRAM))
@@ -261,7 +278,7 @@ impl Publication {
         let mut audio_datagrams = (control.is_some() && audio.is_some())
             .then(|| live_datagrams(AUDIO_DATAGRAM))
             .transpose()?;
-        let datagram_video = media_datagrams::MediaDatagrams::configured(true, direct && repair);
+        let datagram_video = media_datagrams::MediaDatagrams::configured(true, repair);
         let datagram_audio = media_datagrams::MediaDatagrams::new(false);
         // Install before the origin is exposed: existing consumers cannot change source.
         if let Some(track) = video_datagrams.as_mut() {
@@ -322,11 +339,46 @@ impl Publication {
             audio.channel_config = Some("2".into());
             tracks.push(audio);
         }
+        let media = if self.control.is_some() {
+            [
+                (VIDEO, "screen", MediaTransport::Stream, true),
+                (
+                    VIDEO_DATAGRAM,
+                    "screen",
+                    MediaTransport::Datagram,
+                    self.video_datagrams.is_some(),
+                ),
+                (
+                    AUDIO,
+                    "device-audio",
+                    MediaTransport::Stream,
+                    self.audio.is_some(),
+                ),
+                (
+                    AUDIO_DATAGRAM,
+                    "device-audio",
+                    MediaTransport::Datagram,
+                    self.audio_datagrams.is_some(),
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, _, _, present)| *present)
+            .map(|(name, source_id, transport, _)| MediaBinding {
+                name: name.into(),
+                source_id: source_id.into(),
+                transport,
+                primary: true,
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
         let catalog = moq_msf::Catalog::with_ext(
             tracks,
             CatalogExtension {
                 timescale: 1_000_000,
                 control: self.control.clone(),
+                media,
             },
         );
         self.catalog.write_frame(moq_net::frame::Frame::new(
@@ -345,3 +397,7 @@ impl Publication {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
