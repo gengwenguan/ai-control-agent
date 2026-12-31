@@ -509,9 +509,10 @@ paths:
         capable devices, including when preparing for a later switch to Datagram.
         This option does not select Datagram mode. Retries preserve the original
         Group ID and bytes. A video fragment may be retried up to three times,
-        excluding the original, and only before the source frame has spent 200 ms
-        in the send cache. The built-in browser waits up to 200 ms when opted in
-        and 100 ms otherwise, subject to its six-frame window. Audio is not retried.
+        excluding the original, and only before the source frame has spent 350 ms
+        in the send cache. The built-in browser can retain 16 frame IDs and wait
+        up to 350 ms from the first sign of a gap when repair is enabled. Without
+        repair it retains 6 frame IDs and waits up to 100 ms. Audio is not retried.
         Admission tickets still use SETUP.
         Hub rooms use a separate transport. Phone 0.1.92 and Hub 0.6.12
         enable per-hop video Datagram repair there, without this query option.
@@ -538,7 +539,7 @@ paths:
         consumption window. Datagram audio uses one Opus packet per object
         with the same envelope as `audio` and a Group ID equal to timestampUs.
         The direct native publisher produces payloads on QUIC send opportunities.
-        Its video queue is bounded to 16 AUs / 512 KiB; AUs aged 250 ms since
+        Its video queue is bounded to 16 AUs / 512 KiB; AUs aged 400 ms since
         native ingestion are skipped, together with dependent deltas until a
         fresh IDR. A newer retained IDR may supersede an unfinished older GOP.
         Audio is bounded to 8 packets with a 120 ms native-ingestion age limit.
@@ -667,6 +668,9 @@ paths:
         connection carrying silent packets does not prove audible playback.
         Up to 8 listeners share one encoder; each has a queue of 3 packets.
         Encoding stops when the last listener leaves or projection is revoked.
+        A transient capture failure closes active audio subscriptions. During
+        the 10-second cooldown an upgrade returns 503 (audio_unavailable).
+        Check status.audio.available after the cooldown before subscribing again.
         Each binary message is uint32 big-endian JSON-header byte length,
         UTF-8 JSON header, followed by one raw Opus packet (no Ogg container).
         Header: type=audio, version=1, instanceId, generation, sequence,

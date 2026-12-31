@@ -137,8 +137,10 @@ class ControlHttpServer(
                     session.uri == "/api/v1/screen/video" &&
                         (profile.isTv || videoStream?.invoke() == null || !frameStore.status().projectionActive) ->
                         problemResponse(ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "video_unavailable", "视频需要手机录屏授权"))
-                    session.uri == "/api/v1/screen/audio" && audioUnavailableReason() != null ->
-                        problemResponse(ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "audio_unavailable", requireNotNull(audioUnavailableReason())))
+                    session.uri == "/api/v1/screen/audio" ->
+                        audioUnavailableReason()?.let {
+                            problemResponse(ApiProblem(Response.Status.SERVICE_UNAVAILABLE, "audio_unavailable", it))
+                        } ?: super.serve(session)
                     else -> super.serve(session)
                 }
             } else route(session)
@@ -303,6 +305,7 @@ class ControlHttpServer(
         val capture = frameStore.status()
         val captureAvailable = demand?.isAvailable ?: capture.projectionActive
         val mediaVolume = mediaVolumeJson()
+        val audioReason = audioUnavailableReason()
         return JSONObject()
             .put("service", SERVICE_NAME)
             .put("instanceId", instanceId)
@@ -316,7 +319,7 @@ class ControlHttpServer(
                 JSONObject()
                     .put("screenCapture", captureAvailable)
                     .put("screenVideo", !profile.isTv && videoStream?.invoke() != null && capture.projectionActive)
-                    .put("playbackAudio", audioUnavailableReason() == null)
+                    .put("playbackAudio", audioReason == null)
                     .put("mediaVolume", mediaVolume.getBoolean("available"))
                     .put("coordinateGestures", captureAvailable && backend.isGestureAvailable)
                     .put("continuousDrag", captureAvailable && backend.isDragAvailable)
@@ -353,8 +356,8 @@ class ControlHttpServer(
                 .put("codec", "h264").put("maxFps", 30).put("maxDimension", 1280))
             .put("moq", moq.status(!profile.isTv && videoStream?.invoke() != null && capture.projectionActive))
             .put("audio", JSONObject()
-                .put("available", audioUnavailableReason() == null)
-                .put("reason", audioUnavailableReason() ?: JSONObject.NULL)
+                .put("available", audioReason == null)
+                .put("reason", audioReason ?: JSONObject.NULL)
                 .put("active", audioStream?.invoke()?.active == true)
                 .put("subscribers", audioStream?.invoke()?.subscriberCount ?: 0)
                 .put("url", "/api/v1/screen/audio").put("transport", "wss")

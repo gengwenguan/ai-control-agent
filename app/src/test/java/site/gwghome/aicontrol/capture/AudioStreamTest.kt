@@ -62,8 +62,11 @@ class AudioStreamTest {
             stream.fail("transient glitch")
             assertThrows(IllegalStateException::class.java) { stream.subscribe {} }
             now += 9_999L
+            assertEquals("transient glitch", stream.error)
             assertThrows(IllegalStateException::class.java) { stream.subscribe {} }
             now += 1L
+            // Both transports check availability before they attempt to subscribe.
+            assertEquals(null, stream.error)
             stream.subscribe {}.use {
                 assertTrue(stream.active)
                 assertEquals(null, stream.error)

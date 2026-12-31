@@ -25,7 +25,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
-      - run: cargo test
+      - run: python3 moq/prepare-deps.py
+      - run: cargo test --locked
         working-directory: moq/native
 
   android-jvm:

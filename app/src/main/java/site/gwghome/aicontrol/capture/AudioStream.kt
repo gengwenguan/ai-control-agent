@@ -15,18 +15,16 @@ class AudioStream(
     private val clients = mutableSetOf<Subscription>()
     private var closed = false
     private var failedAtMs = 0L
-    @Volatile var error: String? = null
-        private set
+    private var failure: String? = null
+    val error: String? @Synchronized get() =
+        failure?.takeIf { clockMs() - failedAtMs < errorCooldownMs }
     val active: Boolean get() = synchronized(this) { !closed && clients.isNotEmpty() }
     val subscriberCount: Int get() = synchronized(this) { clients.size }
 
     @Synchronized
     fun subscribe(disconnect: () -> Unit): Subscription {
         check(!closed) { "Screen projection stopped" }
-        if (error != null) {
-            check(clockMs() - failedAtMs >= errorCooldownMs) { error ?: "Screen projection stopped" }
-            error = null
-        }
+        error?.let { throw IllegalStateException(it) }
         check(clients.size < 8) { "Too many audio listeners" }
         return Subscription(disconnect).also { clients.add(it); onActivity() }
     }
@@ -43,7 +41,7 @@ class AudioStream(
 
     @Synchronized
     fun fail(reason: String) {
-        error = reason
+        failure = reason
         failedAtMs = clockMs()
         clients.toList().forEach { it.disconnect(); it.close() }
     }
