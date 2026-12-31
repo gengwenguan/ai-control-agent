@@ -6,13 +6,19 @@ import org.junit.Test
 
 class ScreenVideoEncoderProfileTest {
     @Test
-    fun longerGopAndMainBeforeBaselineFallback() {
-        assertEquals(5, ScreenVideoEncoderDefaults.I_FRAME_INTERVAL_SECONDS)
-        val candidates = ScreenVideoEncoderDefaults.candidateProfiles()
-        assertEquals(2, candidates.size)
-        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCProfileMain, candidates[0].profile)
-        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, candidates[0].level)
-        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, candidates[1].profile)
-        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, candidates[1].level)
+    fun alignedGopAndApiGatedProfileFallback() {
+        assertEquals(2, ScreenVideoEncoderDefaults.I_FRAME_INTERVAL_SECONDS)
+
+        val api29 = ScreenVideoEncoderDefaults.candidateProfiles(29)
+        assertEquals(2, api29.size)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCProfileMain, api29[0].profile)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, api29[0].level)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, api29[1].profile)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, api29[1].level)
+
+        val api28 = ScreenVideoEncoderDefaults.candidateProfiles(28)
+        assertEquals(1, api28.size)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, api28[0].profile)
+        assertEquals(MediaCodecInfo.CodecProfileLevel.AVCLevel4, api28[0].level)
     }
 }

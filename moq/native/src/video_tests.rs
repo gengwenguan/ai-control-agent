@@ -167,3 +167,24 @@ fn parses_screen_v1_cross_repo_golden_envelope() -> Result<()> {
     assert_eq!((parsed.header.width, parsed.header.height), (32, 32));
     Ok(())
 }
+
+#[tokio::test]
+async fn group_stays_open_past_2s_gop_and_cuts_after_lifetime() -> Result<()> {
+    let mut publication = Publication::new("video-gop-fixture", None, false)?;
+    let mut video = Video::default();
+    assert!(!video.on_frame(&mut publication, unit(1_000_000, true)?)?);
+    assert!(!video.on_frame(&mut publication, unit(1_033_333, false)?)?);
+
+    // Simulate a GOP open for 2.5s (> 2s I-frame interval): must not cut mid-GOP.
+    video.current.as_mut().context("missing GOP")?.opened =
+        Instant::now() - Duration::from_millis(2500);
+    assert!(!video.on_frame(&mut publication, unit(1_066_666, false)?)?);
+    assert!(video.current.is_some());
+
+    // Once open past GROUP_LIFETIME (4.5s), cut cleanly and ask for a new IDR.
+    video.current.as_mut().context("missing GOP")?.opened =
+        Instant::now() - Duration::from_millis(4600);
+    assert!(video.on_frame(&mut publication, unit(1_100_000, false)?)?);
+    assert!(video.current.is_none());
+    Ok(())
+}

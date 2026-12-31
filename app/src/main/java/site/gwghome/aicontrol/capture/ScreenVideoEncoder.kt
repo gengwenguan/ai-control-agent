@@ -25,18 +25,30 @@ private val EMPTY_BYTES = ByteArray(0)
 internal data class VideoEncoderProfile(val profile: Int, val level: Int)
 
 internal object ScreenVideoEncoderDefaults {
-    const val I_FRAME_INTERVAL_SECONDS = 5
+    const val I_FRAME_INTERVAL_SECONDS = 2
+    const val OPERATING_RATE_FPS = 60
 
-    fun candidateProfiles(): List<VideoEncoderProfile> = listOf(
-        VideoEncoderProfile(
-            MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
-            MediaCodecInfo.CodecProfileLevel.AVCLevel4,
-        ),
-        VideoEncoderProfile(
-            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-            MediaCodecInfo.CodecProfileLevel.AVCLevel4,
-        ),
-    )
+    fun candidateProfiles(sdkInt: Int = Build.VERSION.SDK_INT): List<VideoEncoderProfile> =
+        if (sdkInt >= 29) {
+            listOf(
+                VideoEncoderProfile(
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+                ),
+                VideoEncoderProfile(
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+                ),
+            )
+        } else {
+            // API < 29 has no KEY_MAX_B_FRAMES=0 guarantee; stay on Baseline to prevent reordering.
+            listOf(
+                VideoEncoderProfile(
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+                ),
+            )
+        }
 }
 
 /** All methods run on the capture thread; a single projection texture serves AVC and AI JPEG. */
@@ -49,8 +61,8 @@ internal class ScreenVideoEncoder(
     private val onError: (Exception) -> Unit,
 ) : Closeable {
     private val scale = minOf(1.0, 1280.0 / maxOf(sourceWidth, sourceHeight))
-    val width = ((sourceWidth * scale).roundToInt() / 16 * 16).coerceAtLeast(16)
-    val height = ((sourceHeight * scale).roundToInt() / 16 * 16).coerceAtLeast(16)
+    val width = (((sourceWidth * scale).roundToInt() + 8) / 16 * 16).coerceAtLeast(16)
+    val height = (((sourceHeight * scale).roundToInt() + 8) / 16 * 16).coerceAtLeast(16)
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private var codecStarted = false
     private val budget = RelayCaptureBudget()
@@ -65,8 +77,14 @@ internal class ScreenVideoEncoder(
     private var eglContext = EGL14.EGL_NO_CONTEXT
     private var window = EGL14.EGL_NO_SURFACE
     private var pbuffer = EGL14.EGL_NO_SURFACE
+    private var currentSurface = EGL14.EGL_NO_SURFACE
     private var texture = 0
     private var program = 0
+    private var imageLoc = -1
+    private var flipYLoc = -1
+    private var transformLoc = -1
+    private var positionLoc = -1
+    private var uvLoc = -1
     private var surfaceTexture: SurfaceTexture? = null
     private var projectionSurface: Surface? = null
     val surface: Surface get() = requireNotNull(projectionSurface)
@@ -131,39 +149,55 @@ internal class ScreenVideoEncoder(
             var configured = false
             var lastError: Exception? = null
             for (candidate in ScreenVideoEncoderDefaults.candidateProfiles()) {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, VideoStream.NOMINAL_BITRATE)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, ScreenVideoEncoderDefaults.I_FRAME_INTERVAL_SECONDS)
-                    setInteger(MediaFormat.KEY_PROFILE, candidate.profile)
-                    // ACodec on older Android requires level whenever profile is specified.
-                    setInteger(MediaFormat.KEY_LEVEL, candidate.level)
-                    if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                }
-                // API 22 uses the Looper on which this encoder was constructed.
-                if (Build.VERSION.SDK_INT >= 23) codec.setCallback(callback, handler)
-                else codec.setCallback(callback)
-                try {
-                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    inputSurface = codec.createInputSurface()
-                    codec.start()
-                    codecStarted = true
-                    configured = true
-                    break
-                } catch (error: Exception) {
-                    if (error !is MediaCodec.CodecException &&
-                        error !is IllegalArgumentException &&
-                        error !is IllegalStateException
-                    ) {
-                        throw error
+                for (lowLatency in listOf(true, false)) {
+                    val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                        setInteger(MediaFormat.KEY_BIT_RATE, VideoStream.NOMINAL_BITRATE)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, ScreenVideoEncoderDefaults.I_FRAME_INTERVAL_SECONDS)
+                        setInteger(MediaFormat.KEY_PROFILE, candidate.profile)
+                        // ACodec on older Android requires level whenever profile is specified.
+                        setInteger(MediaFormat.KEY_LEVEL, candidate.level)
+                        if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        if (lowLatency) {
+                            if (Build.VERSION.SDK_INT >= 23) {
+                                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                                setInteger(MediaFormat.KEY_OPERATING_RATE, ScreenVideoEncoderDefaults.OPERATING_RATE_FPS)
+                            }
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                setInteger(MediaFormat.KEY_LATENCY, 1)
+                            }
+                        }
                     }
-                    lastError = error
-                    Log.w("ScreenVideoEncoder", "AVC profile ${candidate.profile} rejected, trying fallback", error)
-                    inputSurface?.release()
-                    inputSurface = null
-                    runCatching { codec.reset() }
+                    // API 22 uses the Looper on which this encoder was constructed.
+                    if (Build.VERSION.SDK_INT >= 23) codec.setCallback(callback, handler)
+                    else codec.setCallback(callback)
+                    try {
+                        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        inputSurface = codec.createInputSurface()
+                        codec.start()
+                        codecStarted = true
+                        configured = true
+                        break
+                    } catch (error: Exception) {
+                        if (error !is MediaCodec.CodecException &&
+                            error !is IllegalArgumentException &&
+                            error !is IllegalStateException
+                        ) {
+                            throw error
+                        }
+                        lastError = error
+                        Log.w(
+                            "ScreenVideoEncoder",
+                            "AVC profile ${candidate.profile} lowLatency=$lowLatency rejected, trying fallback",
+                            error,
+                        )
+                        inputSurface?.release()
+                        inputSurface = null
+                        runCatching { codec.reset() }
+                    }
                 }
+                if (configured) break
             }
             if (!configured) throw (lastError ?: IllegalStateException("No supported AVC encoder profile"))
             check(EGL14.eglInitialize(egl, IntArray(2), 0, IntArray(2), 1)) { "EGL initialization failed" }
@@ -208,11 +242,17 @@ internal class ScreenVideoEncoder(
             GLES20.glDeleteShader(vertex)
             GLES20.glDeleteShader(fragment)
             check(linked[0] != 0) { "Video shader linking failed" }
+            imageLoc = GLES20.glGetUniformLocation(program, "image")
+            flipYLoc = GLES20.glGetUniformLocation(program, "flipY")
+            transformLoc = GLES20.glGetUniformLocation(program, "transform")
+            positionLoc = GLES20.glGetAttribLocation(program, "position")
+            uvLoc = GLES20.glGetAttribLocation(program, "uv")
             surfaceTexture = SurfaceTexture(texture).apply {
-                setDefaultBufferSize(sourceWidth, sourceHeight)
+                setDefaultBufferSize(width, height)
                 setOnFrameAvailableListener({ onFrameAvailable() }, handler)
             }
             projectionSurface = Surface(surfaceTexture)
+            makeCurrent(window)
         } catch (error: Exception) {
             close()
             throw error
@@ -220,7 +260,7 @@ internal class ScreenVideoEncoder(
     }
 
     fun acquireFrame() {
-        makeCurrent(pbuffer)
+        makeCurrent(window)
         surfaceTexture?.updateTexImage()
         surfaceTexture?.getTransformMatrix(transform)
         hasFrame = true
@@ -237,15 +277,19 @@ internal class ScreenVideoEncoder(
     fun snapshot(): Bitmap? {
         if (!hasFrame) return null
         makeCurrent(pbuffer)
-        draw(flipY = -1f)
-        val expected = width * height * 4
-        val bytes = snapshotBuffer?.takeIf { it.capacity() == expected }
-            ?: ByteBuffer.allocateDirect(expected).order(ByteOrder.nativeOrder()).also { snapshotBuffer = it }
-        bytes.clear()
-        GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
-        bytes.rewind()
-        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-            copyPixelsFromBuffer(bytes)
+        try {
+            draw(flipY = -1f)
+            val expected = width * height * 4
+            val bytes = snapshotBuffer?.takeIf { it.capacity() == expected }
+                ?: ByteBuffer.allocateDirect(expected).order(ByteOrder.nativeOrder()).also { snapshotBuffer = it }
+            bytes.clear()
+            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
+            bytes.rewind()
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                copyPixelsFromBuffer(bytes)
+            }
+        } finally {
+            makeCurrent(window)
         }
     }
 
@@ -294,7 +338,9 @@ internal class ScreenVideoEncoder(
     private fun bytes(buffer: ByteBuffer): ByteArray = ByteArray(buffer.remaining()).also { buffer.duplicate().get(it) }
 
     private fun makeCurrent(target: android.opengl.EGLSurface) {
+        if (currentSurface == target) return
         check(EGL14.eglMakeCurrent(egl, target, target, eglContext)) { "EGL makeCurrent failed" }
+        currentSurface = target
     }
 
     private fun draw(flipY: Float = 1f) {
@@ -302,17 +348,15 @@ internal class ScreenVideoEncoder(
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "image"), 0)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "flipY"), flipY)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "transform"), 1, false, transform, 0)
-        val position = GLES20.glGetAttribLocation(program, "position")
-        val uv = GLES20.glGetAttribLocation(program, "uv")
+        GLES20.glUniform1i(imageLoc, 0)
+        GLES20.glUniform1f(flipYLoc, flipY)
+        GLES20.glUniformMatrix4fv(transformLoc, 1, false, transform, 0)
         vertices.position(0)
-        GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 16, vertices)
+        GLES20.glVertexAttribPointer(positionLoc, 2, GLES20.GL_FLOAT, false, 16, vertices)
         vertices.position(2)
-        GLES20.glVertexAttribPointer(uv, 2, GLES20.GL_FLOAT, false, 16, vertices)
-        GLES20.glEnableVertexAttribArray(position)
-        GLES20.glEnableVertexAttribArray(uv)
+        GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, 16, vertices)
+        GLES20.glEnableVertexAttribArray(positionLoc)
+        GLES20.glEnableVertexAttribArray(uvLoc)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -341,6 +385,7 @@ internal class ScreenVideoEncoder(
                 GLES20.glDeleteTextures(1, intArrayOf(texture), 0)
             }
             EGL14.eglMakeCurrent(egl, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            currentSurface = EGL14.EGL_NO_SURFACE
             if (window != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(egl, window)
             if (pbuffer != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(egl, pbuffer)
             EGL14.eglDestroyContext(egl, eglContext)

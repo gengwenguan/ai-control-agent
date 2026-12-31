@@ -276,7 +276,17 @@ async fn run_control(
                         }
                         Command::Ping => (),
                         Command::SetVideoBitrate { bps } => {
-                            if matches!(bps, 180_000 | 260_000 | 420_000 | 700_000) {
+                            if matches!(
+                                bps,
+                                180_000
+                                    | 240_000
+                                    | 260_000
+                                    | 420_000
+                                    | 480_000
+                                    | 700_000
+                                    | 900_000
+                                    | 1_500_000
+                            ) {
                                 pending_video_rate = Some(bps);
                             }
                         }
@@ -417,7 +427,7 @@ async fn run_control(
             // is busy; a rate adjustment must never close the control session.
             if let Some(requested) = pending_video_rate {
                 let exclusive = video_ready && video_datagrams_wanted && !video_stream_demand.wanted();
-                let bps = if exclusive { requested } else { 700_000 };
+                let bps = if exclusive { requested } else { 1_500_000 };
                 if notify(Event::HubVideoRate { id: id.into(), bps }).is_ok() {
                     pending_video_rate = None;
                 }

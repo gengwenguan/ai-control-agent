@@ -13,17 +13,23 @@ class VideoStreamTest {
     fun relayRateCannotLowerOtherLocalViewersOrOutliveItsSubscription() {
         VideoStream({}, {}).use { stream ->
             val relay = stream.subscribe {}
+            relay.setRelayBitrate(900_000)
+            assertEquals(900_000, stream.encoderBitrate)
+            relay.setRelayBitrate(480_000)
+            assertEquals(480_000, stream.encoderBitrate)
+            relay.setRelayBitrate(240_000)
+            assertEquals(240_000, stream.encoderBitrate)
             relay.setRelayBitrate(260_000)
             assertEquals(260_000, stream.encoderBitrate)
             relay.setRelayBitrate(-1)
             assertEquals(260_000, stream.encoderBitrate)
-            stream.subscribe {}.use { assertEquals(700_000, stream.encoderBitrate) }
+            stream.subscribe {}.use { assertEquals(VideoStream.NOMINAL_BITRATE, stream.encoderBitrate) }
             assertEquals(260_000, stream.encoderBitrate)
             relay.setViewers(2)
-            assertEquals(700_000, stream.encoderBitrate)
+            assertEquals(VideoStream.NOMINAL_BITRATE, stream.encoderBitrate)
             relay.close()
             relay.setRelayBitrate(180_000)
-            stream.subscribe {}.use { assertEquals(700_000, stream.encoderBitrate) }
+            stream.subscribe {}.use { assertEquals(VideoStream.NOMINAL_BITRATE, stream.encoderBitrate) }
         }
     }
     private fun frame(timestamp: Long, key: Boolean = false, generation: Long = 1) =
@@ -50,14 +56,15 @@ class VideoStreamTest {
         var requests = 0
         VideoStream({}, { requests++ }).use { stream ->
             stream.subscribe {}.use { viewer ->
-                stream.publish(frame(1, key = true))
-                stream.publish(frame(2))
-                stream.publish(frame(3))
+                for (timestamp in 1L..VideoStream.QUEUE_CAPACITY.toLong()) {
+                    stream.publish(frame(timestamp, key = timestamp == 1L))
+                }
                 val beforeOverflow = requests
-                stream.publish(frame(4))
-                stream.publish(frame(5))
+                val overflowTs = VideoStream.QUEUE_CAPACITY.toLong() + 1L
+                stream.publish(frame(overflowTs))
+                stream.publish(frame(overflowTs + 1L))
                 assertEquals(beforeOverflow + 1, requests)
-                val recovery = frame(6, key = true)
+                val recovery = frame(overflowTs + 2L, key = true)
                 stream.publish(recovery)
                 assertSame(recovery, viewer.next())
                 assertNull(viewer.next())
@@ -96,14 +103,15 @@ class VideoStreamTest {
     fun keyFrameAtOverflowResumesImmediately() {
         VideoStream({}, {}).use { stream ->
             stream.subscribe {}.use { viewer ->
-                stream.publish(frame(1, key = true))
-                stream.publish(frame(2))
-                stream.publish(frame(3))
-                val recovery = frame(4, key = true)
+                for (timestamp in 1L..VideoStream.QUEUE_CAPACITY.toLong()) {
+                    stream.publish(frame(timestamp, key = timestamp == 1L))
+                }
+                val recoveryTs = VideoStream.QUEUE_CAPACITY.toLong() + 1L
+                val recovery = frame(recoveryTs, key = true)
                 stream.publish(recovery)
-                stream.publish(frame(5))
+                stream.publish(frame(recoveryTs + 1L))
                 assertSame(recovery, viewer.next())
-                assertEquals(5L, viewer.next()!!.timestampUs)
+                assertEquals(recoveryTs + 1L, viewer.next()!!.timestampUs)
                 assertNull(viewer.next())
             }
         }
@@ -114,13 +122,14 @@ class VideoStreamTest {
         VideoStream({}, {}).use { stream ->
             stream.subscribe {}.use { slow ->
                 stream.subscribe {}.use { fast ->
-                    for (timestamp in 1L..6L) {
+                    val overflowTs = VideoStream.QUEUE_CAPACITY.toLong() + 1L
+                    for (timestamp in 1L..overflowTs) {
                         val current = frame(timestamp, key = timestamp == 1L)
                         stream.publish(current)
                         assertSame(current, fast.next())
                     }
                     assertNull(slow.next())
-                    val key = frame(7, key = true)
+                    val key = frame(overflowTs + 1L, key = true)
                     stream.publish(key)
                     assertSame(key, slow.next())
                     assertSame(key, fast.next())

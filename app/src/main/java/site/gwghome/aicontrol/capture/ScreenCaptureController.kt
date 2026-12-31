@@ -17,6 +17,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,18 +32,32 @@ class ScreenCaptureController(
     private val appContext = context.applicationContext
     private val thread = HandlerThread("phone-screen-capture").apply { start() }
     private val handler = Handler(thread.looper)
+    private val displayManager = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val released = AtomicBoolean(false)
+    @Volatile private var displayDirty = true
+    private var lastDisplayCheckAt = 0L
+    private var scheduledRenderAtMs = Long.MAX_VALUE
+    private var virtualDisplayWidth = 0
+    private var virtualDisplayHeight = 0
+    private var virtualDisplayDpi = 0
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) displayDirty = true
+        }
+    }
     val demand = PhoneCaptureDemand(frameStore, onActivity = { handler.post(::updateCaptureActivity) })
     private val videoPacer = VideoFramePacer()
     val video: VideoStream = VideoStream(
         onActivity = { handler.post(::updateCaptureActivity) },
         onKeyFrame = {
             handler.post {
-                videoPacer.onKeyFrameRequested(SystemClock.uptimeMillis())
+                val now = SystemClock.uptimeMillis()
+                videoPacer.onKeyFrameRequested(now)
                 runCatching { videoEncoder?.requestKeyFrame() }
                 if (!released.get() && video.active && videoEncoder != null) {
-                    handler.removeCallbacks(renderVideo)
-                    handler.post(renderVideo)
+                    scheduleRenderAt(now, force = true)
                 }
             }
         },
@@ -56,10 +71,18 @@ class ScreenCaptureController(
     private var lastVideoJpegAt = 0L
     private val renderVideo = object : Runnable {
         override fun run() {
+            scheduledRenderAtMs = Long.MAX_VALUE
             if (released.get() || !video.active) return
             val startedAt = SystemClock.uptimeMillis()
             try {
-                val info = readDisplayInfo()
+                val currentInfo = displayInfo
+                val info = if (currentInfo == null || displayDirty || startedAt - lastDisplayCheckAt >= DISPLAY_RECHECK_FALLBACK_MS) {
+                    displayDirty = false
+                    lastDisplayCheckAt = startedAt
+                    readDisplayInfo()
+                } else {
+                    currentInfo
+                }
                 if (info != displayInfo) {
                     reconfigure(info)
                     return // Reconfiguration starts the new encoder's render loop.
@@ -91,7 +114,7 @@ class ScreenCaptureController(
                     VideoFramePacer.IDLE_INTERVAL_MS
                 }
                 // Processing is part of the frame interval, not an extra delay.
-                handler.postAtTime(this, startedAt + videoPacer.nextDelayMs(startedAt, maxDelay))
+                scheduleRenderAt(startedAt + videoPacer.nextDelayMs(startedAt, maxDelay), force = true)
             } catch (error: Exception) {
                 stopVideo(error)
             }
@@ -150,8 +173,31 @@ class ScreenCaptureController(
     }
 
     init {
+        displayManager.registerDisplayListener(displayListener, handler)
         mediaProjection.registerCallback(projectionCallback, handler)
         handler.post(::startCapture)
+    }
+
+    private fun scheduleRenderAt(targetAtMs: Long, force: Boolean = false) {
+        if (!force && targetAtMs >= scheduledRenderAtMs) return
+        scheduledRenderAtMs = targetAtMs
+        handler.removeCallbacks(renderVideo)
+        val now = SystemClock.uptimeMillis()
+        if (targetAtMs <= now) handler.post(renderVideo)
+        else handler.postAtTime(renderVideo, targetAtMs)
+    }
+
+    private fun cancelScheduledRender() {
+        scheduledRenderAtMs = Long.MAX_VALUE
+        handler.removeCallbacks(renderVideo)
+    }
+
+    private fun ensureVirtualDisplaySize(width: Int, height: Int, dpi: Int) {
+        if (virtualDisplayWidth == width && virtualDisplayHeight == height && virtualDisplayDpi == dpi) return
+        virtualDisplay?.resize(width, height, dpi)
+        virtualDisplayWidth = width
+        virtualDisplayHeight = height
+        virtualDisplayDpi = dpi
     }
 
     fun close() {
@@ -189,6 +235,11 @@ class ScreenCaptureController(
                 null,
                 handler,
             )
+            virtualDisplayWidth = info.width
+            virtualDisplayHeight = info.height
+            virtualDisplayDpi = info.densityDpi
+            displayDirty = false
+            lastDisplayCheckAt = SystemClock.uptimeMillis()
             updateCaptureActivity()
         } catch (error: RuntimeException) {
             Log.e("ScreenCapture", "Failed to start screen capture", error)
@@ -221,14 +272,13 @@ class ScreenCaptureController(
                     updateCaptureActivity()
                 }
             } else if (demand.schedule().mode != "on_demand") {
-                handler.removeCallbacks(renderVideo)
-                handler.post(renderVideo)
+                scheduleRenderAt(SystemClock.uptimeMillis(), force = true)
             }
             return
         }
         if (videoEncoder != null) {
             virtualDisplay?.surface = null
-            handler.removeCallbacks(renderVideo)
+            cancelScheduledRender()
             videoEncoder?.close()
             videoEncoder = null
             outputPaused = true
@@ -243,8 +293,11 @@ class ScreenCaptureController(
         } else {
             if (outputPaused) {
                 val info = readDisplayInfo()
+                displayDirty = false
+                lastDisplayCheckAt = SystemClock.uptimeMillis()
                 lastEncodedAt = 0L
                 if (info != displayInfo) reconfigure(info)
+                else ensureVirtualDisplaySize(info.width, info.height, info.densityDpi)
                 // Reconfiguration while paused also leaves the output detached.
                 // Discard any pre-pause buffer, then attach the current reader.
                 imageReader?.acquireLatestImage()?.close()
@@ -313,13 +366,15 @@ class ScreenCaptureController(
         recycleBitmaps()
         val oldReader = imageReader
         val newReader = createImageReader(info)
-        virtualDisplay?.resize(info.width, info.height, info.densityDpi)
         virtualDisplay?.surface = null
-        handler.removeCallbacks(renderVideo)
+        ensureVirtualDisplaySize(info.width, info.height, info.densityDpi)
+        cancelScheduledRender()
         videoEncoder?.close()
         videoEncoder = null
         imageReader = newReader
         displayInfo = info
+        displayDirty = false
+        lastDisplayCheckAt = SystemClock.uptimeMillis()
         screenEpoch = frameStore.updateDisplay(
             info.width,
             info.height,
@@ -343,11 +398,11 @@ class ScreenCaptureController(
         lastVideoJpegAt = 0L
         val encoder = ScreenVideoEncoder(info.width, info.height, handler,
             onFrameAvailable = {
+                val now = SystemClock.uptimeMillis()
                 texturePending = true
-                videoPacer.onNewTexture(SystemClock.uptimeMillis())
+                videoPacer.onNewTexture(now)
                 if (!released.get() && video.active && videoEncoder != null) {
-                    handler.removeCallbacks(renderVideo)
-                    handler.post(renderVideo)
+                    scheduleRenderAt(videoPacer.nextActiveRenderAtMs(now))
                 }
             },
             onAccessUnit = { timestamp, key, codec, data ->
@@ -358,10 +413,11 @@ class ScreenCaptureController(
             },
             onError = ::stopVideo)
         videoEncoder = encoder
+        virtualDisplay?.surface = null
+        ensureVirtualDisplaySize(encoder.width, encoder.height, info.densityDpi)
         virtualDisplay?.surface = encoder.surface
         outputPaused = false
-        handler.removeCallbacks(renderVideo)
-        handler.post(renderVideo)
+        scheduleRenderAt(SystemClock.uptimeMillis(), force = true)
     }
 
     private fun stopVideo(error: Exception) {
@@ -456,7 +512,8 @@ class ScreenCaptureController(
     private fun releaseResources(stopProjection: Boolean) {
         audioEncoder?.close()
         audioEncoder = null
-        handler.removeCallbacks(renderVideo)
+        cancelScheduledRender()
+        displayManager.unregisterDisplayListener(displayListener)
         virtualDisplay?.surface = null
         videoEncoder?.close()
         videoEncoder = null
@@ -498,5 +555,6 @@ class ScreenCaptureController(
     private companion object {
         const val MAX_IMAGES = 3
         const val MAX_OUTPUT_WIDTH = 720
+        const val DISPLAY_RECHECK_FALLBACK_MS = 2_000L
     }
 }

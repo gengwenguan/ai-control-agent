@@ -10,8 +10,8 @@ use crate::media_datagrams::MediaDatagrams;
 use crate::{Publication, VideoConfig};
 
 pub const MAX_PACKET: usize = 256 * 1024;
-const MAX_GROUP: usize = 512 * 1024;
-const GROUP_LIFETIME: Duration = Duration::from_millis(1500);
+const MAX_GROUP: usize = 1024 * 1024;
+const GROUP_LIFETIME: Duration = Duration::from_millis(4500);
 const PENDING_FRAMES: usize = 16;
 const PENDING_TIME: Duration = Duration::from_millis(350);
 const CONSUMPTION_TIMEOUT: Duration = Duration::from_secs(3);

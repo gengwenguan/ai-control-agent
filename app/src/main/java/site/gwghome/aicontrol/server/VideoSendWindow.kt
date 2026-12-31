@@ -15,12 +15,12 @@ internal class VideoSendWindow {
     private var closed = false
 
     fun awaitCredit(): Boolean = lock.withLock {
-        while (!closed && pending.size >= 3) available.await()
+        while (!closed && pending.size >= MAX_IN_FLIGHT) available.await()
         !closed
     }
 
     fun sent(nowNs: Long): Long = lock.withLock {
-        check(!closed && pending.size < 3)
+        check(!closed && pending.size < MAX_IN_FLIGHT)
         (++sequence).also { pending.addLast(it to nowNs) }
     }
 
@@ -45,5 +45,9 @@ internal class VideoSendWindow {
     fun close() = lock.withLock {
         closed = true
         available.signalAll()
+    }
+
+    companion object {
+        internal const val MAX_IN_FLIGHT = 6
     }
 }

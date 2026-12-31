@@ -62,11 +62,11 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
             private set
 
         internal fun setRelayBitrate(bps: Int) = synchronized(this@VideoStream) {
-            if (!closed && (bps == NOMINAL_BITRATE || bps == 420_000 || bps == 260_000 || bps == 180_000)) {
+            if (!closed && bps in ALLOWED_RELAY_BITRATES) {
                 relayBitrate = bps
             }
         }
-        private val queue = ArrayBlockingQueue<VideoFrame>(3)
+        private val queue = ArrayBlockingQueue<VideoFrame>(QUEUE_CAPACITY)
         private var waitingForKey = true
         private var generation = -1L
         internal var viewers = 1
@@ -123,7 +123,11 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
     }
 
     companion object {
-        internal const val NOMINAL_BITRATE = 700_000
+        internal const val NOMINAL_BITRATE = 1_500_000
+        internal const val QUEUE_CAPACITY = 6
+        private val ALLOWED_RELAY_BITRATES = setOf(
+            1_500_000, 900_000, 700_000, 480_000, 420_000, 260_000, 240_000, 180_000,
+        )
         private const val MAX_VIEWERS = 8
     }
 }

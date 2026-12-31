@@ -13,31 +13,29 @@ class VideoSendWindowTest {
     @Test
     fun cumulativeAcknowledgementReleasesCredits() {
         val window = VideoSendWindow()
-        assertEquals(1L, window.sent(10))
-        assertEquals(2L, window.sent(20))
-        assertEquals(3L, window.sent(30))
-        assertThrows(IllegalStateException::class.java) { window.sent(40) }
+        for (i in 1L..VideoSendWindow.MAX_IN_FLIGHT.toLong()) {
+            assertEquals(i, window.sent(i * 10))
+        }
+        assertThrows(IllegalStateException::class.java) { window.sent(70) }
         assertTrue(window.acknowledge(2))
-        assertEquals(4L, window.sent(40))
-        assertEquals(5L, window.sent(50))
-        assertThrows(IllegalStateException::class.java) { window.sent(60) }
-        assertTrue(window.acknowledge(5))
+        assertEquals(7L, window.sent(70))
+        assertEquals(8L, window.sent(80))
+        assertThrows(IllegalStateException::class.java) { window.sent(90) }
+        assertTrue(window.acknowledge(8))
         assertFalse(window.expired(2_000_000_000))
     }
 
     @Test
     fun invalidOrDuplicateAcknowledgementCannotGrantExtraCredits() {
         val window = VideoSendWindow()
-        window.sent(10)
-        window.sent(20)
-        window.sent(30)
+        repeat(VideoSendWindow.MAX_IN_FLIGHT) { window.sent((it + 1) * 10L) }
         assertFalse(window.acknowledge(0))
         assertFalse(window.acknowledge(-1))
-        assertFalse(window.acknowledge(4))
+        assertFalse(window.acknowledge(VideoSendWindow.MAX_IN_FLIGHT.toLong() + 1))
         assertTrue(window.acknowledge(1))
-        window.sent(40)
+        window.sent(70)
         assertTrue(window.acknowledge(1))
-        assertThrows(IllegalStateException::class.java) { window.sent(50) }
+        assertThrows(IllegalStateException::class.java) { window.sent(80) }
     }
 
     @Test
@@ -59,7 +57,7 @@ class VideoSendWindowTest {
     @Test
     fun blockedSenderWakesOnAcknowledgementAndOnClose() {
         val window = VideoSendWindow()
-        repeat(3) { window.sent(it.toLong()) }
+        repeat(VideoSendWindow.MAX_IN_FLIGHT) { window.sent(it.toLong()) }
         val worker = Executors.newSingleThreadExecutor()
         try {
             val entered = CountDownLatch(1)
@@ -71,12 +69,12 @@ class VideoSendWindowTest {
             assertFalse(waiting.isDone)
             window.acknowledge(1)
             assertTrue(waiting.get(1, TimeUnit.SECONDS))
-            window.sent(4)
+            window.sent(7)
             val closing = worker.submit<Boolean> { window.awaitCredit() }
             window.close()
             assertFalse(closing.get(1, TimeUnit.SECONDS))
             assertFalse(window.awaitCredit())
-            assertThrows(IllegalStateException::class.java) { window.sent(5) }
+            assertThrows(IllegalStateException::class.java) { window.sent(8) }
         } finally {
             window.close()
             worker.shutdownNow()
@@ -87,7 +85,7 @@ class VideoSendWindowTest {
     fun slowViewerCannotUseOrExpireAnotherViewersCredits() {
         val slow = VideoSendWindow()
         val fast = VideoSendWindow()
-        repeat(3) { slow.sent(0) }
+        repeat(VideoSendWindow.MAX_IN_FLIGHT) { slow.sent(0) }
         assertFalse(fast.acknowledge(1))
         repeat(10) {
             val sequence = fast.sent(0)

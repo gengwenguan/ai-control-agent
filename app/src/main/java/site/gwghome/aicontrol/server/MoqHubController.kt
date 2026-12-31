@@ -164,7 +164,7 @@ internal class MoqHubController(
                                 queue.use {
                                     while (!queue.closed && !stopping) {
                                         val frame = queue.next() ?: continue
-                                        if (System.nanoTime() / 1_000 - frame.timestampUs > 250_000 ||
+                                        if (System.nanoTime() / 1_000 - frame.timestampUs > 350_000 ||
                                             !MoqNative.publish(connection, frame.packet(instanceId))) queue.discardPendingFrames()
                                     }
                                 }

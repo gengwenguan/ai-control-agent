@@ -43,7 +43,7 @@ internal class VideoWebSocket(
                     while (!viewer.closed && isOpen && window.awaitCredit()) {
                         val frame = viewer.next() ?: continue
                         val now = System.nanoTime()
-                        if (now / 1000 - frame.timestampUs > 250_000) {
+                        if (now / 1000 - frame.timestampUs > 350_000) {
                             viewer.discardPendingFrames()
                             continue
                         }

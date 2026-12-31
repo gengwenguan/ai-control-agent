@@ -150,7 +150,7 @@ internal class MoqVideoController(
             try {
                 while (!queue.closed && alive) {
                     val frame = queue.next() ?: continue
-                    if (System.nanoTime() / 1_000 - frame.timestampUs > 250_000 ||
+                    if (System.nanoTime() / 1_000 - frame.timestampUs > 350_000 ||
                         !MoqNative.publish(handle, frame.packet(instanceId))) queue.discardPendingFrames()
                 }
             } finally {
