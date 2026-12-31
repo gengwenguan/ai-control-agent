@@ -7,9 +7,14 @@ import java.util.concurrent.TimeUnit
 data class AudioPacket(val generation: Long, val timestampUs: Long, val data: ByteArray)
 
 /** Opus packets can resume after a loss; keep only recent audio for each viewer. */
-class AudioStream(private val onActivity: () -> Unit) : Closeable {
+class AudioStream(
+    private val onActivity: () -> Unit,
+    private val errorCooldownMs: Long = 10_000L,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) : Closeable {
     private val clients = mutableSetOf<Subscription>()
     private var closed = false
+    private var failedAtMs = 0L
     @Volatile var error: String? = null
         private set
     val active: Boolean get() = synchronized(this) { !closed && clients.isNotEmpty() }
@@ -17,7 +22,11 @@ class AudioStream(private val onActivity: () -> Unit) : Closeable {
 
     @Synchronized
     fun subscribe(disconnect: () -> Unit): Subscription {
-        check(!closed && error == null) { error ?: "Screen projection stopped" }
+        check(!closed) { "Screen projection stopped" }
+        if (error != null) {
+            check(clockMs() - failedAtMs >= errorCooldownMs) { error ?: "Screen projection stopped" }
+            error = null
+        }
         check(clients.size < 8) { "Too many audio listeners" }
         return Subscription(disconnect).also { clients.add(it); onActivity() }
     }
@@ -35,6 +44,7 @@ class AudioStream(private val onActivity: () -> Unit) : Closeable {
     @Synchronized
     fun fail(reason: String) {
         error = reason
+        failedAtMs = clockMs()
         clients.toList().forEach { it.disconnect(); it.close() }
     }
 

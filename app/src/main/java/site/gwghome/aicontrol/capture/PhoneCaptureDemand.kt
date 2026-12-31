@@ -8,6 +8,7 @@ class PhoneCaptureDemand(
 ) : CaptureDemand {
     private val lock = Object()
     private var requiredFrameId: Long? = null
+    private var waiters = 0
     private var closed = false
 
     override val isAvailable: Boolean
@@ -38,20 +39,22 @@ class PhoneCaptureDemand(
             ) {
                 return status.latestFrame
             }
-            requiredFrameId ?: (status.latestFrame?.id ?: -1L).also {
+            val previous = requiredFrameId ?: (status.latestFrame?.id ?: -1L).also {
                 requiredFrameId = it
                 shouldActivate = true
             }
+            waiters++
+            previous
         }
         if (shouldActivate) onActivity()
-        var timedOut = false
+        var shouldDeactivate = false
         val frame = synchronized(lock) {
             val deadline = monotonicMillis() + REQUEST_TIMEOUT_MS
             try {
                 while (!closed && (store.latest()?.id ?: -1L) == before) {
                     val remaining = deadline - monotonicMillis()
                     if (remaining <= 0) {
-                        timedOut = true
+                        shouldDeactivate = true
                         requiredFrameId = null
                         lock.notifyAll()
                         break
@@ -60,11 +63,18 @@ class PhoneCaptureDemand(
                 }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
+                if (waiters <= 1 && requiredFrameId != null) {
+                    requiredFrameId = null
+                    shouldDeactivate = true
+                    lock.notifyAll()
+                }
                 return@synchronized null
+            } finally {
+                waiters = (waiters - 1).coerceAtLeast(0)
             }
             store.latest()?.takeIf { !closed && it.id != before }
         }
-        if (timedOut) onActivity()
+        if (shouldDeactivate) onActivity()
         return frame
     }
 

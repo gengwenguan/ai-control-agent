@@ -29,8 +29,10 @@ internal class MoqHubController(
     @Synchronized
     fun configure(settings: HubRoomSettings?) {
         if (settings != null && worker?.let { it.settings.sameAs(settings) && it.isAlive } == true) return
-        worker?.shutdown()
+        val previous = worker
         worker = null
+        previous?.shutdown()
+        previous?.let { runCatching { it.join(1_000) } }
         if (settings != null && MoqNative.loaded) worker = Worker(settings).also(Thread::start)
     }
 
@@ -47,11 +49,17 @@ internal class MoqHubController(
         private var audioSource: AudioStream? = null
         private var videoQueue: VideoStream.Subscription? = null
         private var audioQueue: AudioStream.Subscription? = null
+        private var videoRetryAtMs = 0L
+        private var audioRetryAtMs = 0L
 
         init { isDaemon = true }
 
         fun shutdown() {
             stopping = true
+            val current = handle
+            if (current != 0L) {
+                runCatching { MoqNative.stop(current) }
+            }
         }
 
         override fun run() {
@@ -134,44 +142,68 @@ internal class MoqHubController(
 
         private fun syncMedia(connection: Long) {
             val id = peer ?: return
+            val nowMs = System.nanoTime() / 1_000_000L
             val video = if (videoWanted && !stopping) stream() else null
-            if (video !== videoSource || videoQueue?.closed == true) {
+            if (video !== videoSource) {
+                videoRetryAtMs = 0L
+            }
+            if ((video !== videoSource || videoQueue?.closed == true) && (video == null || nowMs >= videoRetryAtMs)) {
                 videoQueue?.close()
                 videoSource = null
                 videoQueue = null
-                if (video != null) runCatching {
-                    val queue = video.subscribe {}
-                    videoQueue = queue
-                    videoSource = video
-                    if (!MoqNative.allowVideo(connection, id)) queue.close() else publisher("hub-room-video") {
-                        queue.use {
-                            while (!queue.closed && !stopping) {
-                                val frame = queue.next() ?: continue
-                                if (System.nanoTime() / 1_000 - frame.timestampUs > 250_000 ||
-                                    !MoqNative.publish(connection, frame.packet(instanceId))) queue.discardPendingFrames()
+                if (video != null) {
+                    val started = runCatching {
+                        val queue = video.subscribe {}
+                        videoQueue = queue
+                        videoSource = video
+                        if (!MoqNative.allowVideo(connection, id)) {
+                            queue.close()
+                            false
+                        } else {
+                            publisher("hub-room-video") {
+                                queue.use {
+                                    while (!queue.closed && !stopping) {
+                                        val frame = queue.next() ?: continue
+                                        if (System.nanoTime() / 1_000 - frame.timestampUs > 250_000 ||
+                                            !MoqNative.publish(connection, frame.packet(instanceId))) queue.discardPendingFrames()
+                                    }
+                                }
                             }
+                            true
                         }
+                    }.getOrDefault(false)
+                    if (!started) {
+                        videoRetryAtMs = nowMs + 5_000L
                     }
                 }
             }
             val sound = if (audioWanted && !stopping) audio() else null
-            if (sound !== audioSource || audioQueue?.closed == true) {
+            if (sound !== audioSource) {
+                audioRetryAtMs = 0L
+            }
+            if ((sound !== audioSource || audioQueue?.closed == true) && (sound == null || nowMs >= audioRetryAtMs)) {
                 audioQueue?.close()
                 audioSource = null
                 audioQueue = null
-                if (sound != null) runCatching {
-                    val queue = sound.subscribe {}
-                    audioQueue = queue
-                    audioSource = sound
-                    publisher("hub-room-audio") {
-                        queue.use {
-                            while (!queue.closed && !stopping) {
-                                val packet = queue.next() ?: continue
-                                if (!queue.closed && System.nanoTime() / 1_000 - packet.timestampUs <= 250_000) {
-                                    MoqNative.publishAudio(connection, packet.timestampUs, packet.packet(instanceId))
+                if (sound != null) {
+                    val started = runCatching {
+                        val queue = sound.subscribe {}
+                        audioQueue = queue
+                        audioSource = sound
+                        publisher("hub-room-audio") {
+                            queue.use {
+                                while (!queue.closed && !stopping) {
+                                    val packet = queue.next() ?: continue
+                                    if (!queue.closed && System.nanoTime() / 1_000 - packet.timestampUs <= 250_000) {
+                                        MoqNative.publishAudio(connection, packet.timestampUs, packet.packet(instanceId))
+                                    }
                                 }
                             }
                         }
+                        true
+                    }.getOrDefault(false)
+                    if (!started) {
+                        audioRetryAtMs = nowMs + 5_000L
                     }
                 }
             }

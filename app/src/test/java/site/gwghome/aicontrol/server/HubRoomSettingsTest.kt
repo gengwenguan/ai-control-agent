@@ -103,4 +103,49 @@ class HubRoomSettingsTest {
         assertEquals("", settings.retainedControllerToken(deviceAddress, room, "https://other.example.com"))
         assertEquals("", settings.retainedControllerToken(deviceAddress, room, ""))
     }
+
+    @Test
+    fun parsesCameraHubRoomPairingBundleJson() {
+        val controllerToken = "c".repeat(64)
+        val json = """
+            {"type":"camera_hub_room","address":"moqt://hub.example.com:4443/","room":"phone-02","token":"$deviceToken","hubUrl":"https://hub.example.com:8443","controllerToken":"$controllerToken"}
+        """.trimIndent()
+        val parsed = requireNotNull(HubRoomSettings.parsePairingPayload(json))
+        assertEquals("moqt://hub.example.com:4443/", parsed.address)
+        assertEquals("phone-02", parsed.room)
+        assertEquals(deviceToken, parsed.token)
+        assertEquals("https://hub.example.com:8443", parsed.controlOrigin)
+        assertEquals(controllerToken, parsed.controllerToken)
+    }
+
+    @Test
+    fun parsesEscapedJsonAndControlOriginFallback() {
+        val json = """{"roomId":"tv-01","deviceToken":"$deviceToken","controlOrigin":"https:\/\/hub.example.com:8443"}"""
+        val parsed = requireNotNull(HubRoomSettings.parsePairingPayload(json))
+        assertEquals("tv-01", parsed.room)
+        assertEquals(deviceToken, parsed.token)
+        assertEquals("https://hub.example.com:8443", parsed.controlOrigin)
+        assertNull(parsed.address)
+        assertNull(parsed.controllerToken)
+    }
+
+    @Test
+    fun parsesPhoneControlShareUrl() {
+        val controllerToken = "d".repeat(64)
+        val url = "https://hub.example.com:8443/phone-control?room=phone-02#token=$controllerToken"
+        val parsed = requireNotNull(HubRoomSettings.parsePairingPayload(url))
+        assertEquals("https://hub.example.com:8443", parsed.controlOrigin)
+        assertEquals("phone-02", parsed.room)
+        assertEquals(controllerToken, parsed.controllerToken)
+        assertNull(parsed.token)
+    }
+
+    @Test
+    fun rejectsEmptyOrUnrecognizedPairingText() {
+        assertNull(HubRoomSettings.parsePairingPayload(""))
+        assertNull(HubRoomSettings.parsePairingPayload("   "))
+        assertNull(HubRoomSettings.parsePairingPayload("hello world"))
+        assertNull(HubRoomSettings.parsePairingPayload("{}"))
+        assertNull(HubRoomSettings.parsePairingPayload("https://hub.example.com/"))
+    }
 }

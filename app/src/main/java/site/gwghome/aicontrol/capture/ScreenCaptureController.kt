@@ -138,6 +138,12 @@ class ScreenCaptureController(
                     encodeFrame(image.image, currentInfo, image.sampledAtMonotonicUs)
                 }
             }
+        } catch (error: RuntimeException) {
+            Log.w("ScreenCapture", "Frame encode failed", error)
+            frameStore.recordCaptureError("画面采集异常：${error.message ?: error.javaClass.simpleName}")
+        } catch (error: OutOfMemoryError) {
+            Log.e("ScreenCapture", "Out of memory encoding frame", error)
+            frameStore.recordCaptureError("画面采集内存不足")
         } finally {
             image.image.close()
         }
@@ -162,27 +168,40 @@ class ScreenCaptureController(
     }
 
     private fun startCapture() {
-        val info = readDisplayInfo()
-        displayInfo = info
-        screenEpoch = frameStore.beginProjection(
-            info.width,
-            info.height,
-            info.rotation,
-            info.densityDpi,
-        )
-        val reader = createImageReader(info)
-        imageReader = reader
-        virtualDisplay = mediaProjection.createVirtualDisplay(
-            "PhoneRemoteControl",
-            info.width,
-            info.height,
-            info.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            handler,
-        )
-        updateCaptureActivity()
+        try {
+            val info = readDisplayInfo()
+            displayInfo = info
+            screenEpoch = frameStore.beginProjection(
+                info.width,
+                info.height,
+                info.rotation,
+                info.densityDpi,
+            )
+            val reader = createImageReader(info)
+            imageReader = reader
+            virtualDisplay = mediaProjection.createVirtualDisplay(
+                "PhoneRemoteControl",
+                info.width,
+                info.height,
+                info.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler,
+            )
+            updateCaptureActivity()
+        } catch (error: RuntimeException) {
+            Log.e("ScreenCapture", "Failed to start screen capture", error)
+            frameStore.recordCaptureError("屏幕采集启动失败：${error.message ?: error.javaClass.simpleName}")
+            if (released.compareAndSet(false, true)) {
+                demand.close()
+                video.close()
+                audio.close()
+                releaseResources(stopProjection = true)
+                onProjectionStopped()
+                thread.quitSafely()
+            }
+        }
     }
 
     private fun updateCaptureActivity() {
@@ -201,6 +220,9 @@ class ScreenCaptureController(
                     video.disconnectAll()
                     updateCaptureActivity()
                 }
+            } else if (demand.schedule().mode != "on_demand") {
+                handler.removeCallbacks(renderVideo)
+                handler.post(renderVideo)
             }
             return
         }

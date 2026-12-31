@@ -71,6 +71,7 @@ internal class ScreenVideoEncoder(
     private var projectionSurface: Surface? = null
     val surface: Surface get() = requireNotNull(projectionSurface)
     private var hasFrame = false
+    private var snapshotBuffer: ByteBuffer? = null
     private var parameterSets = byteArrayOf()
     private var codecName = ""
     private val transform = FloatArray(16)
@@ -194,11 +195,11 @@ internal class ScreenVideoEncoder(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             program = GLES20.glCreateProgram()
             val vertex = shader(GLES20.GL_VERTEX_SHADER,
-                "attribute vec2 position; attribute vec2 uv; uniform mat4 transform; varying vec2 tex; " +
-                    "void main(){gl_Position=vec4(position,0.,1.);tex=(transform*vec4(uv,0.,1.)).xy;}")
+                "attribute vec2 position; attribute vec2 uv; uniform mat4 transform; uniform float flipY; varying vec2 tex; " +
+                    "void main(){gl_Position=vec4(position.x, position.y * flipY, 0., 1.);tex=(transform*vec4(uv,0.,1.)).xy;}")
             val fragment = shader(GLES20.GL_FRAGMENT_SHADER,
                 "#extension GL_OES_EGL_image_external : require\nprecision mediump float; " +
-                    "uniform samplerExternalOES image; varying vec2 tex; void main(){gl_FragColor=texture2D(image,tex);}")
+                    "uniform samplerExternalOES image; varying vec2 tex; void main(){vec4 c=texture2D(image,tex);gl_FragColor=vec4(c.rgb,1.0);}")
             GLES20.glAttachShader(program, vertex)
             GLES20.glAttachShader(program, fragment)
             GLES20.glLinkProgram(program)
@@ -236,18 +237,16 @@ internal class ScreenVideoEncoder(
     fun snapshot(): Bitmap? {
         if (!hasFrame) return null
         makeCurrent(pbuffer)
-        draw()
-        val bytes = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+        draw(flipY = -1f)
+        val expected = width * height * 4
+        val bytes = snapshotBuffer?.takeIf { it.capacity() == expected }
+            ?: ByteBuffer.allocateDirect(expected).order(ByteOrder.nativeOrder()).also { snapshotBuffer = it }
+        bytes.clear()
         GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
-        // OpenGL readback starts at the bottom. Keep the JPEG and encoded picture in the same orientation.
-        val pixels = IntArray(width * height)
-        for (y in 0 until height) for (x in 0 until width) {
-            val offset = ((height - 1 - y) * width + x) * 4
-            pixels[y * width + x] = (255 shl 24) or
-                ((bytes.get(offset).toInt() and 255) shl 16) or
-                ((bytes.get(offset + 1).toInt() and 255) shl 8) or (bytes.get(offset + 2).toInt() and 255)
+        bytes.rewind()
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            copyPixelsFromBuffer(bytes)
         }
-        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
     private var appliedBitrate = VideoStream.NOMINAL_BITRATE
@@ -298,12 +297,13 @@ internal class ScreenVideoEncoder(
         check(EGL14.eglMakeCurrent(egl, target, target, eglContext)) { "EGL makeCurrent failed" }
     }
 
-    private fun draw() {
+    private fun draw(flipY: Float = 1f) {
         GLES20.glViewport(0, 0, width, height)
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "image"), 0)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "flipY"), flipY)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "transform"), 1, false, transform, 0)
         val position = GLES20.glGetAttribLocation(program, "position")
         val uv = GLES20.glGetAttribLocation(program, "uv")

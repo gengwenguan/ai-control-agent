@@ -305,4 +305,22 @@
     <string name="home_hub_connect_failed">连接未建立，正在重试。请检查设备地址、网络和 Hub 服务；也可能是证书或令牌被拒绝</string>
     <string name="home_hub_room_failed">房间会话未就绪。请核对房间、设备令牌和 Hub 状态</string>
     <string name="home_hub_disconnected">连接已断开，正在自动重连</string>
+    <string name="home_lan_security_chip">无密码 · 仅限可信局域网</string>
+    <string name="home_setup_banner_title">两步快速开始</string>
+    <string name="home_setup_banner_help">第 1 步：开启无障碍服务 → 第 2 步：在同局域网或 Hub 浏览器打开控制地址。</string>
+    <string name="home_tv_scan_title">手机扫码或浏览器打开</string>
+    <string name="home_tv_port_chip">局域网直连 · 9080 端口</string>
+    <string name="home_service_stopped_badge">已停止</string>
+    <string name="home_https_short_title">域名直连 · HTTPS</string>
+    <string name="home_hub_short_title">Hub 中继</string>
+    <string name="hub_paste_pairing">一键粘贴配对配置</string>
+    <string name="hub_paste_dialog_title">粘贴配对 JSON 或分享链接</string>
+    <string name="hub_paste_dialog_hint">粘贴 Hub 创建房间后的配对 JSON，或 /phone-control?room=…#token=… 链接</string>
+    <string name="hub_paste_dialog_apply">解析并填入</string>
+    <string name="hub_paste_applied">已自动填入配对配置，请核对后保存</string>
+    <string name="hub_paste_invalid">未识别到有效的配对 JSON 或分享链接</string>
+    <string name="password_show">显示</string>
+    <string name="password_hide">隐藏</string>
+    <string name="tv_guardian_locked_hint">电视守护已开启；如需修改地址或端口，请先关闭下方后台守护。</string>
+    <string name="tv_adb_copy_url">复制电视控制地址</string>
 </resources>

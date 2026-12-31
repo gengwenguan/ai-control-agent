@@ -53,4 +53,21 @@ class AudioStreamTest {
             assertThrows(IllegalStateException::class.java) { stream.subscribe {} }
         }
     }
+
+    @Test
+    fun transientFailureRecoversAfterCooldown() {
+        var now = 1_000L
+        AudioStream({}, errorCooldownMs = 10_000L, clockMs = { now }).use { stream ->
+            stream.subscribe {}
+            stream.fail("transient glitch")
+            assertThrows(IllegalStateException::class.java) { stream.subscribe {} }
+            now += 9_999L
+            assertThrows(IllegalStateException::class.java) { stream.subscribe {} }
+            now += 1L
+            stream.subscribe {}.use {
+                assertTrue(stream.active)
+                assertEquals(null, stream.error)
+            }
+        }
+    }
 }

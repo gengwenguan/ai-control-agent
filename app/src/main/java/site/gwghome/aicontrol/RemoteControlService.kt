@@ -59,7 +59,9 @@ class RemoteControlService : Service() {
         }
         activeHttpServer = httpServer
         activeFrameStore = frameStore
-        activeCaptureDemand = phoneCaptureRouter
+        activeCaptureDemandProvider = {
+            if (profile.isTv) captureController?.demand else phoneCaptureRouter
+        }
         isRunning = true
         if (!profile.isTv) {
             // Optional certificate setup must not prevent the basic control service from starting.
@@ -123,7 +125,7 @@ class RemoteControlService : Service() {
         httpServer = null
         isRunning = false
         activeFrameStore = null
-        activeCaptureDemand = null
+        activeCaptureDemandProvider = null
         super.onDestroy()
     }
 
@@ -136,13 +138,14 @@ class RemoteControlService : Service() {
             Context.MEDIA_PROJECTION_SERVICE,
         ) as MediaProjectionManager
         val projection = projectionManager.getMediaProjection(resultCode, resultData)
-        captureController = ScreenCaptureController(
+        var created: ScreenCaptureController? = null
+        created = ScreenCaptureController(
             context = this,
             mediaProjection = projection,
             frameStore = frameStore,
             onProjectionStopped = {
                 Handler(Looper.getMainLooper()).post {
-                    if (isRunning) {
+                    if (isRunning && captureController === created) {
                         captureController = null
                         startForegroundCompat(
                             buildNotification(getString(R.string.notification_capture_stopped)),
@@ -152,6 +155,7 @@ class RemoteControlService : Service() {
                 }
             },
         )
+        captureController = created
     }
 
     private fun startForegroundCompat(notification: Notification, capture: Boolean) {
@@ -232,13 +236,13 @@ class RemoteControlService : Service() {
         var isRunning: Boolean = false
             private set
         @Volatile private var activeFrameStore: FrameStore? = null
-        @Volatile private var activeCaptureDemand: CaptureDemand? = null
+        @Volatile private var activeCaptureDemandProvider: (() -> CaptureDemand?)? = null
         @Volatile private var activeHttpServer: ControlHttpServer? = null
         internal fun hubPhase(settings: HubRoomSettings): String =
             activeHttpServer?.hub?.phaseFor(settings) ?: "disabled"
         val captureStatus: PhoneCaptureState?
             get() = activeFrameStore?.status()?.let {
-                val demand = activeCaptureDemand
+                val demand = activeCaptureDemandProvider?.invoke()
                 PhoneCaptureState(
                     captureAvailable = demand?.isAvailable == true,
                     captureActive = it.projectionActive,

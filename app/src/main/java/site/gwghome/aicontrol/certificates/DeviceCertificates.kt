@@ -75,14 +75,32 @@ internal class DeviceCertificates private constructor(context: Context) {
     private var generation = 0L
     private var blockedGeneration: Long? = null
     private var transientFailureCount = 0
+    private var lastObservedAddresses: List<String> = emptyList()
+    private var lastSavedSerialized: String = saved.toString()
     private var pending: ScheduledFuture<*>? = null
     private var server: ControlHttpServer? = null
     private var https: ControlHttpsServer? = null
     private var callbackRegistered = false
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = wake()
-        override fun onLost(network: Network) = wake()
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = wake()
+        override fun onAvailable(network: Network) = wake(debounced = true)
+        override fun onLost(network: Network) = wake(debounced = true)
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val addresses = linkProperties.linkAddresses
+                .mapNotNull { it.address?.hostAddress?.substringBefore('%') }
+                .filter { it.contains(':') && !it.startsWith("fe80", ignoreCase = true) }
+                .sorted()
+            val changed = synchronized(lock) {
+                if (addresses == lastObservedAddresses) {
+                    false
+                } else {
+                    lastObservedAddresses = addresses
+                    true
+                }
+            }
+            if (changed) {
+                wake(debounced = true, addressesChanged = true)
+            }
+        }
     }
 
     fun attach(control: ControlHttpServer) {
@@ -165,10 +183,12 @@ internal class DeviceCertificates private constructor(context: Context) {
         https?.takeIf { it.usable }?.let { "https://${it.material.domain}:${ControlHttpsServer.PORT}" }
     }
 
-    private fun wake() = synchronized(lock) {
+    private fun wake(debounced: Boolean = false, addressesChanged: Boolean = true) = synchronized(lock) {
         if (server != null && settings.enabled && blockedGeneration != generation) {
-            transientFailureCount = 0
-            schedule(0)
+            if (addressesChanged) {
+                transientFailureCount = 0
+            }
+            schedule(if (debounced) 2L else 0L)
         }
     }
 
@@ -346,7 +366,11 @@ internal class DeviceCertificates private constructor(context: Context) {
             }
             status = observed
             try {
-                write(stateFile, current)
+                val serialized = current.toString()
+                if (serialized != lastSavedSerialized) {
+                    write(stateFile, current)
+                    lastSavedSerialized = serialized
+                }
                 saved = current
             } catch (_: Exception) {
                 status = observed.copy(state = "error", error = "state_save_failed")
