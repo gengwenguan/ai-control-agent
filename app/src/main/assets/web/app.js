@@ -78,6 +78,11 @@
     openPanel: document.querySelector("#openPanel"),
     closePanel: document.querySelector("#closePanel"),
     focusMode: document.querySelector("#focusMode"),
+    floatNav: document.querySelector("#floatNav"),
+    floatNavToggle: document.querySelector("#floatNavToggle"),
+    floatNavMenu: document.querySelector("#floatNavMenu"),
+    floatOpenPanel: document.querySelector("#floatOpenPanel"),
+    interceptBack: document.querySelector("#interceptBack"),
     restoreControls: document.querySelector("#restoreControls"),
     browserFullscreen: document.querySelector("#browserFullscreen"),
     modeSummary: document.querySelector("#modeSummary"),
@@ -579,8 +584,8 @@
         Boolean(state.drag) || state.unlockBusy || state.layoutBusy;
     });
     for (const button of [elements.openPanel, elements.connection, elements.focusMode,
-      elements.restoreControls, elements.browserFullscreen, document.querySelector("#openTvNodes")]) {
-      button.disabled = state.layoutBusy || state.unlockBusy;
+      elements.floatOpenPanel, elements.restoreControls, elements.browserFullscreen, document.querySelector("#openTvNodes")]) {
+      if (button) button.disabled = state.layoutBusy || state.unlockBusy;
     }
   }
 
@@ -650,15 +655,81 @@
     });
   }
 
+  const FLOAT_POS_STORAGE_KEY = "phone-control-float-pos";
+  const INTERCEPT_BACK_STORAGE_KEY = "phone-control-intercept-back";
+  let interceptBack = true;
+  try { interceptBack = localStorage.getItem(INTERCEPT_BACK_STORAGE_KEY) !== "false"; } catch {}
+  let backGuardActive = false;
+  let releasingBackGuard = false;
+  let floatMenuOpen = false;
+  let floatCollapseTimer = 0;
+  let floatPos = {side: "right", yRatio: 0.72};
+  try {
+    const saved = JSON.parse(localStorage.getItem(FLOAT_POS_STORAGE_KEY) || "null");
+    if (saved && (saved.side === "left" || saved.side === "right") && Number.isFinite(saved.yRatio)) {
+      floatPos = {side: saved.side, yRatio: Math.max(0.08, Math.min(0.92, saved.yRatio))};
+    }
+  } catch {}
+
+  function applyFloatPos() {
+    const nav = elements.floatNav;
+    if (!nav) return;
+    const vh = window.visualViewport?.height || window.innerHeight;
+    const y = Math.max(16, Math.min(vh - 64, vh * floatPos.yRatio));
+    nav.dataset.side = floatPos.side;
+    nav.style.top = `${y}px`;
+    nav.style.bottom = "auto";
+    if (floatPos.side === "left") {
+      nav.style.left = "max(10px, env(safe-area-inset-left))";
+      nav.style.right = "auto";
+    } else {
+      nav.style.right = "max(10px, env(safe-area-inset-right))";
+      nav.style.left = "auto";
+    }
+  }
+
+  function setFloatMenuOpen(open) {
+    floatMenuOpen = open;
+    window.clearTimeout(floatCollapseTimer);
+    if (!elements.floatNav || !elements.floatNavMenu || !elements.floatNavToggle) return;
+    elements.floatNav.dataset.open = String(open);
+    elements.floatNavMenu.hidden = !open;
+    elements.floatNavToggle.setAttribute("aria-expanded", String(open));
+    if (open) {
+      floatCollapseTimer = window.setTimeout(() => setFloatMenuOpen(false), 4500);
+    }
+  }
+
+  function syncBackGuard() {
+    const want = interceptBack && state.focusMode;
+    if (want && !backGuardActive) {
+      try {
+        history.pushState({remoteBackGuard: true}, "", location.href);
+        backGuardActive = true;
+      } catch {}
+    } else if (!want && backGuardActive) {
+      backGuardActive = false;
+      if (history.state?.remoteBackGuard) {
+        releasingBackGuard = true;
+        history.back();
+      }
+    }
+  }
+
   function setFocusMode(enabled, automatic = false) {
     state.focusMode = enabled;
     state.orientationFocus = enabled && automatic;
     document.body.classList.toggle("focus-mode", enabled);
-    elements.restoreControls.hidden = !enabled;
+    if (elements.floatNav) {
+      elements.floatNav.hidden = !enabled;
+      setFloatMenuOpen(false);
+      if (enabled) applyFloatPos();
+    }
+    syncBackGuard();
     if (!enabled && document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
     }
-    (enabled ? elements.restoreControls : elements.focusMode).focus();
+    if (!automatic) (enabled ? elements.floatNavToggle : elements.focusMode)?.focus();
   }
 
   function formatBytes(bytes) {
@@ -1700,6 +1771,7 @@
   }
 
   elements.screenShell.addEventListener("pointerdown", (event) => {
+    if (floatMenuOpen) setFloatMenuOpen(false);
     if (elements.panel.open || state.layoutBusy || state.unlockBusy || event.button !== 0) return;
     if (screenWakeAvailable()) {
       event.preventDefault();
@@ -1985,6 +2057,96 @@
   });
   elements.focusMode.addEventListener("click", () => void changeLayout(() => setFocusMode(true)));
   elements.restoreControls.addEventListener("click", () => void changeLayout(() => setFocusMode(false)));
+  elements.floatOpenPanel?.addEventListener("click", () => {
+    setFloatMenuOpen(false);
+    openPanel("settings", elements.floatNavToggle);
+  });
+  elements.floatNavMenu?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-global-action]")) {
+      window.clearTimeout(floatCollapseTimer);
+      floatCollapseTimer = window.setTimeout(() => setFloatMenuOpen(false), 4500);
+    }
+  });
+  (() => {
+    const nav = elements.floatNav;
+    const ball = elements.floatNavToggle;
+    if (!nav || !ball) return;
+    let drag = null;
+    ball.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 && event.pointerType === "mouse") return;
+      drag = {id: event.pointerId, startX: event.clientX, startY: event.clientY, rect: nav.getBoundingClientRect(), moved: false};
+      ball.setPointerCapture(event.pointerId);
+    });
+    ball.addEventListener("pointermove", (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < 8) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        setFloatMenuOpen(false);
+        nav.classList.add("dragging");
+      }
+      const vw = window.visualViewport?.width || window.innerWidth;
+      const vh = window.visualViewport?.height || window.innerHeight;
+      const x = Math.max(4, Math.min(vw - 50, drag.rect.left + dx));
+      const y = Math.max(16, Math.min(vh - 64, drag.rect.top + dy));
+      nav.style.left = `${x}px`;
+      nav.style.right = "auto";
+      nav.style.top = `${y}px`;
+      nav.style.bottom = "auto";
+    });
+    const finish = (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      const wasDrag = drag.moved;
+      drag = null;
+      nav.classList.remove("dragging");
+      if (!wasDrag) {
+        setFloatMenuOpen(!floatMenuOpen);
+        return;
+      }
+      const vw = window.visualViewport?.width || window.innerWidth;
+      const vh = window.visualViewport?.height || window.innerHeight;
+      const rect = nav.getBoundingClientRect();
+      floatPos = {
+        side: (rect.left + rect.width / 2) < vw / 2 ? "left" : "right",
+        yRatio: Math.max(0.08, Math.min(0.92, rect.top / Math.max(1, vh))),
+      };
+      try { localStorage.setItem(FLOAT_POS_STORAGE_KEY, JSON.stringify(floatPos)); } catch {}
+      applyFloatPos();
+    };
+    ball.addEventListener("pointerup", finish);
+    ball.addEventListener("pointercancel", finish);
+  })();
+  if (elements.interceptBack) {
+    elements.interceptBack.checked = interceptBack;
+    elements.interceptBack.addEventListener("change", () => {
+      interceptBack = elements.interceptBack.checked;
+      try { localStorage.setItem(INTERCEPT_BACK_STORAGE_KEY, String(interceptBack)); } catch {}
+      syncBackGuard();
+    });
+  }
+  window.addEventListener("popstate", () => {
+    if (releasingBackGuard) {
+      releasingBackGuard = false;
+      return;
+    }
+    if (!backGuardActive) return;
+    if (interceptBack && state.focusMode) {
+      try { history.pushState({remoteBackGuard: true}, "", location.href); } catch {}
+      if (elements.panel.open) {
+        elements.panel.close();
+        return;
+      }
+      if (state.statusConnected && state.controlReady && !state.drag && !state.unlockBusy) {
+        void postAction("/api/v1/actions/global", {requestId: requestId(), action: "BACK"})
+          .then(async () => { if (state.isTv) await pollTvUi(); })
+          .catch((error) => setError(error.message, "action"));
+      }
+    } else {
+      backGuardActive = false;
+    }
+  });
   elements.browserFullscreen.addEventListener("click", () => void changeLayout(() => {
     elements.panel.close();
     setFocusMode(true);
@@ -2009,6 +2171,7 @@
     document.documentElement.style.setProperty("--viewport-width", `${window.visualViewport?.width || window.innerWidth}px`);
     document.documentElement.style.setProperty("--viewport-height", `${window.visualViewport?.height || window.innerHeight}px`);
     fitScreen();
+    applyFloatPos();
   }
   window.addEventListener("resize", resizeViewport);
   window.visualViewport?.addEventListener("resize", resizeViewport);

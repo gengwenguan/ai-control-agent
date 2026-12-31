@@ -185,6 +185,12 @@ class ControlHttpServer(
         if (session.method == Method.GET && path == "/diagnostics.js") {
             return assetResponse("web/diagnostics.js", "application/javascript; charset=utf-8")
         }
+        if (session.method == Method.GET && path == "/manifest.webmanifest") {
+            return assetResponse("web/manifest.webmanifest", "application/manifest+json; charset=utf-8")
+        }
+        if (session.method == Method.GET && path == "/icon.svg") {
+            return assetResponse("web/icon.svg", "image/svg+xml")
+        }
         if (session.method == Method.GET && path == "/moq.js" && BuildConfig.MOQ_ENABLED) {
             return assetResponse("moq.js", "text/javascript; charset=utf-8")
         }
