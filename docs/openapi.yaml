@@ -21,8 +21,6 @@ info:
     management credentials authenticate the client to camera-hub only; neither
     control listener provides caller authentication. Shell/TV HTTPS is unavailable.
     MoQ phone APKs from 0.1.84 can opt into a camera-hub remote-control room.
-    Weak-network evaluation is a Hub room API, not a phone HTTP endpoint.
-    Phone 0.1.94 can acknowledge per-run upstream video Datagram repair settings and counters.
     From 0.1.88 with Hub 0.6.6, supported rooms also expose video clock probes on
     the Hub room API. They use the phone's video timestamp clock; screenshots
     and the direct device endpoints are unaffected.

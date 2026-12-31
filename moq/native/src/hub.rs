@@ -128,7 +128,7 @@ fn room_publication(room: &str, id: &str, audio: bool) -> Result<Publication> {
             drag_move_action_anchor: true,
             media_switch: false,
             snapshot_track: Some(SCREENSHOTS.into()),
-            actions: Some(ACTIONS.iter().copied().chain(["evaluationRepair","adaptiveVideoBitrate"]).map(String::from).collect()),
+            actions: Some(ACTIONS.iter().copied().chain(["adaptiveVideoBitrate"]).map(String::from).collect()),
             video_clock: Some(true),
         }),
         audio,
@@ -246,19 +246,6 @@ async fn run_control(
                     ensure!(command.control_session_id == id && command.instance_id == instance, CloseReason::InvalidCommand);
                     match command.message {
                         Command::Action { request_id, path, body } => {
-                            if path == "/internal/evaluation/video-repair" {
-                                ensure!(body["requestId"].as_str()==Some(&request_id)
-                                    && body["instanceId"].as_str()==Some(instance), CloseReason::InvalidCommand);
-                                if let Some(enabled)=body.get("enabled"){
-                                    publication.datagram_video.allow_repair(enabled.as_bool().context("invalid evaluation repair setting")?);
-                                }
-                                let ack=serde_json::to_vec(&serde_json::json!({"type":"result","instanceId":instance,
-                                    "requestId":request_id,"httpStatus":200,"body":{"enabled":body["enabled"],
-                                        "repairs":publication.datagram_video.repairs()}}))?;
-                                results.write_frame(frame::Frame::new(Timestamp::unscaled(result_index),ack))?;
-                                result_index+=1;
-                                continue;
-                            }
                             ensure!(
                                 supported_action(&path)
                                     && body["requestId"].as_str() == Some(&request_id)
