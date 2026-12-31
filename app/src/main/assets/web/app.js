@@ -12,8 +12,8 @@
   const DRAG_DURATION_MS = 32;
   const DRAG_IDLE_MS = 30000;
   const DRAG_PATH = "/api/v1/actions/drag";
-  const VIDEO_MAX_DELAY_MS = 250;
-  const VIDEO_STALE_MS = 1000;
+  const VIDEO_MAX_DELAY_MS = 450;
+  const VIDEO_STALE_MS = 2000;
   const MOQ_KEY_TIMEOUT_MS = 2000;
   const VIDEO_FRAME_TIMEOUT_MS = 4000;
   const VIDEO_RETRY_DELAYS_MS = [500, 1000, 2000];
@@ -2250,8 +2250,7 @@
       if (video.switchingMedia) return;
       const idleMs = performance.now() - video.lastFrame;
       if (idleMs > VIDEO_STALE_MS && state.frame) {
-        if (video.mediaTransport !== "datagram") invalidateVideoPicture();
-        else if (!video.keyRequestedAt) {
+        if (!video.keyRequestedAt) {
           requestDragEnd(true);
           clearLocalPointer();
         }
@@ -2272,7 +2271,14 @@
         } else if (video.keyRequestedAt && performance.now() - video.keyRequestedAt > MOQ_KEY_TIMEOUT_MS) {
           recoverVideo("MoQ 关键帧恢复超时");
         }
-      } else if (idleMs > VIDEO_FRAME_TIMEOUT_MS) recoverVideo("视频未收到可显示的画面");
+      } else {
+        if (idleMs > VIDEO_STALE_MS && video.key && !video.keyRequestedAt) {
+          video.keyRequestedAt = performance.now();
+          if (video.decoder && !video.configuring) resetVideoDecoder(video);
+          else video.key();
+        }
+        if (idleMs > VIDEO_FRAME_TIMEOUT_MS) recoverVideo("视频未收到可显示的画面");
+      }
     }, 250);
     if (video.type === "moq") {
       void startMoq(video, state.moq);
@@ -2470,7 +2476,7 @@
     }
     // A recovery IDR anchors a fresh playback timeline. Keeping the old
     // minimum after a path delay change would reject every replacement IDR.
-    if (isMoq && video.waitingForKey && meta.keyFrame) video.clockOffset = receivedAt - timestamp / 1000;
+    if (video.waitingForKey && meta.keyFrame) video.clockOffset = receivedAt - timestamp / 1000;
     // Bound queued input and decode delay within the current playback timeline.
     video.clockOffset = Math.min(video.clockOffset, receivedAt - timestamp / 1000);
     const displayDeadline = Math.min(receivedAt + VIDEO_MAX_DELAY_MS,
@@ -2514,7 +2520,7 @@
     const {frame, meta} = picture;
     try {
       if (state.video !== video || document.hidden) return;
-      if (performance.now() > meta.displayDeadline) {
+      if (performance.now() > meta.displayDeadline && !(meta.keyFrame && !state.frame)) {
         resetVideoDecoder(video);
         acknowledgeVideo(video, meta.sequence);
         return;
