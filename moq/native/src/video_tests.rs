@@ -152,3 +152,18 @@ async fn delayed_consumer_drains_intact_gop_before_a_new_idr() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn parses_screen_v1_cross_repo_golden_envelope() -> Result<()> {
+    let header = r#"{"version":1,"generation":"1","screenEpoch":"7","timestampUs":"1033333","codec":"avc1.42c00a","width":32,"height":32,"keyFrame":true}"#;
+    let mut raw = (header.len() as u32).to_be_bytes().to_vec();
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+    let parsed = AccessUnit::parse(Bytes::from(raw))?;
+    assert!(parsed.key_frame());
+    assert_eq!(parsed.timestamp_us(), 1_033_333);
+    assert_eq!(parsed.header.screen_epoch, "7");
+    assert_eq!(parsed.header.codec, "avc1.42c00a");
+    assert_eq!((parsed.header.width, parsed.header.height), (32, 32));
+    Ok(())
+}

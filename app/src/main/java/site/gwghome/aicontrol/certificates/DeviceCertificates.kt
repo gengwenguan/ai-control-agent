@@ -41,6 +41,18 @@ internal data class CertificateStatus(
     val retryAtEpoch: Long = 0,
 )
 
+internal object CertificateStatusMapper {
+    private val TRANSIENT_BACKOFF_SECONDS = longArrayOf(5L, 15L, 30L, 60L)
+
+    fun publicState(listenerActive: Boolean, syncState: String): String =
+        if (listenerActive) "ready" else syncState
+
+    fun transientRetryDelaySeconds(consecutiveFailures: Int): Long {
+        val index = (consecutiveFailures - 1).coerceIn(0, TRANSIENT_BACKOFF_SECONDS.lastIndex)
+        return TRANSIENT_BACKOFF_SECONDS[index]
+    }
+}
+
 /** One background client per app process. Settings and private key never enter the public control API. */
 internal class DeviceCertificates private constructor(context: Context) {
     private val app = context.applicationContext
@@ -62,6 +74,7 @@ internal class DeviceCertificates private constructor(context: Context) {
         private set
     private var generation = 0L
     private var blockedGeneration: Long? = null
+    private var transientFailureCount = 0
     private var pending: ScheduledFuture<*>? = null
     private var server: ControlHttpServer? = null
     private var https: ControlHttpsServer? = null
@@ -122,6 +135,7 @@ internal class DeviceCertificates private constructor(context: Context) {
                     settings = next
                     generation++
                     blockedGeneration = null
+                    transientFailureCount = 0
                     status = CertificateStatus(if (next.enabled) "pending" else "idle", updated.optString("base_domain"))
                     schedule(0)
                 }
@@ -136,8 +150,13 @@ internal class DeviceCertificates private constructor(context: Context) {
     }
 
     fun publicStatus(): JSONObject = synchronized(lock) {
-        JSONObject().put("enabled", settings.enabled).put("active", https?.usable == true)
-            .put("port", ControlHttpsServer.PORT).put("state", status.state)
+        val usable = https?.usable == true
+        JSONObject()
+            .put("enabled", settings.enabled)
+            .put("active", usable)
+            .put("port", ControlHttpsServer.PORT)
+            .put("state", CertificateStatusMapper.publicState(usable, status.state))
+            .put("syncState", status.state)
     }
 
     val active: Boolean get() = synchronized(lock) { https?.usable == true }
@@ -147,7 +166,10 @@ internal class DeviceCertificates private constructor(context: Context) {
     }
 
     private fun wake() = synchronized(lock) {
-        if (server != null && settings.enabled && blockedGeneration != generation) schedule(0)
+        if (server != null && settings.enabled && blockedGeneration != generation) {
+            transientFailureCount = 0
+            schedule(0)
+        }
     }
 
     /** Call with lock held. Pending events take priority over the next periodic renewal check. */
@@ -172,6 +194,7 @@ internal class DeviceCertificates private constructor(context: Context) {
             revision = generation
         }
         var retry = 60L
+        var transientFailure = false
         var observed = status.copy(state = "pending", error = null, managementError = null, retryAtEpoch = 0)
         try {
             config.validated()
@@ -300,16 +323,27 @@ internal class DeviceCertificates private constructor(context: Context) {
                 }
             }
         } catch (problem: CertificateProblem) {
-            observed = observed.copy(state = when (problem.code) {
+            val mappedState = when (problem.code) {
                 "hub_http_401" -> "authorization_required"
-                "hub_network_unavailable", "same_network_stable_ipv6_required" -> "waiting_network"
+                "hub_network_unavailable", "same_network_stable_ipv6_required" -> {
+                    transientFailure = true
+                    "waiting_network"
+                }
                 else -> "error"
-            }, error = problem.code)
+            }
+            observed = observed.copy(state = mappedState, error = problem.code)
         } catch (_: Exception) {
+            transientFailure = true
             observed = observed.copy(state = "error", error = "sync_failed")
         }
         synchronized(lock) {
             if (generation != revision || server == null) return
+            if (transientFailure) {
+                transientFailureCount++
+                retry = minOf(retry, CertificateStatusMapper.transientRetryDelaySeconds(transientFailureCount))
+            } else {
+                transientFailureCount = 0
+            }
             status = observed
             try {
                 write(stateFile, current)

@@ -20,6 +20,24 @@ import java.nio.ByteOrder
 import kotlin.math.roundToInt
 
 private const val RATE_STATS_TAG = "RelayVideoStats"
+private val EMPTY_BYTES = ByteArray(0)
+
+internal data class VideoEncoderProfile(val profile: Int, val level: Int)
+
+internal object ScreenVideoEncoderDefaults {
+    const val I_FRAME_INTERVAL_SECONDS = 5
+
+    fun candidateProfiles(): List<VideoEncoderProfile> = listOf(
+        VideoEncoderProfile(
+            MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+            MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+        ),
+        VideoEncoderProfile(
+            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+            MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+        ),
+    )
+}
 
 /** All methods run on the capture thread; a single projection texture serves AVC and AI JPEG. */
 internal class ScreenVideoEncoder(
@@ -71,14 +89,16 @@ internal class ScreenVideoEncoder(
                     buffer.limit(info.offset + info.size)
                     if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                        val data = AvcAccessUnit.annexB(bytes(buffer))
                         check(codecName.isNotEmpty()) { "Missing AVC output configuration" }
-                        val size = data.size + if (key) parameterSets.size else 0
+                        val frameBytes = AvcAccessUnit.copyAccessUnit(
+                            buffer,
+                            if (key) parameterSets else EMPTY_BYTES,
+                        )
+                        val size = frameBytes.size
                         budget.encoded(size, android.os.SystemClock.uptimeMillis())
                         sampleBytes += size
                         sampleFrames++
-                        onAccessUnit(info.presentationTimeUs, key, codecName,
-                            if (key) parameterSets + data else data)
+                        onAccessUnit(info.presentationTimeUs, key, codecName, frameBytes)
                     }
                 } finally {
                     codec.releaseOutputBuffer(index, false)
@@ -107,23 +127,44 @@ internal class ScreenVideoEncoder(
 
     init {
         try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, VideoStream.NOMINAL_BITRATE)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                // ACodec on older Android requires level whenever profile is specified.
-                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4)
-                if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            var configured = false
+            var lastError: Exception? = null
+            for (candidate in ScreenVideoEncoderDefaults.candidateProfiles()) {
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, VideoStream.NOMINAL_BITRATE)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, ScreenVideoEncoderDefaults.I_FRAME_INTERVAL_SECONDS)
+                    setInteger(MediaFormat.KEY_PROFILE, candidate.profile)
+                    // ACodec on older Android requires level whenever profile is specified.
+                    setInteger(MediaFormat.KEY_LEVEL, candidate.level)
+                    if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                // API 22 uses the Looper on which this encoder was constructed.
+                if (Build.VERSION.SDK_INT >= 23) codec.setCallback(callback, handler)
+                else codec.setCallback(callback)
+                try {
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    inputSurface = codec.createInputSurface()
+                    codec.start()
+                    codecStarted = true
+                    configured = true
+                    break
+                } catch (error: Exception) {
+                    if (error !is MediaCodec.CodecException &&
+                        error !is IllegalArgumentException &&
+                        error !is IllegalStateException
+                    ) {
+                        throw error
+                    }
+                    lastError = error
+                    Log.w("ScreenVideoEncoder", "AVC profile ${candidate.profile} rejected, trying fallback", error)
+                    inputSurface?.release()
+                    inputSurface = null
+                    runCatching { codec.reset() }
+                }
             }
-            // API 22 uses the Looper on which this encoder was constructed.
-            if (Build.VERSION.SDK_INT >= 23) codec.setCallback(callback, handler)
-            else codec.setCallback(callback)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = codec.createInputSurface()
-            codec.start()
-            codecStarted = true
+            if (!configured) throw (lastError ?: IllegalStateException("No supported AVC encoder profile"))
             check(EGL14.eglInitialize(egl, IntArray(2), 0, IntArray(2), 1)) { "EGL initialization failed" }
             eglInitialized = true
             val configs = arrayOfNulls<android.opengl.EGLConfig>(1)

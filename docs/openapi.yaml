@@ -1948,7 +1948,7 @@ components:
         https:
           type: object
           description: Phone APK optional listener state; active is local readiness, not external reachability.
-          required: [enabled, active, port, state]
+          required: [enabled, active, port, state, syncState]
           properties:
             enabled:
               type: boolean
@@ -1961,7 +1961,11 @@ components:
             state:
               type: string
               enum: [unavailable, idle, pending, ready, waiting_network, authorization_required, error]
-              description: TV and standalone Shell report unavailable. No token, CSR or private key is exposed.
+              description: Ready whenever the local listener has a valid certificate; otherwise mirrors syncState. TV and standalone Shell report unavailable. No token, CSR or private key is exposed.
+            syncState:
+              type: string
+              enum: [unavailable, idle, pending, ready, waiting_network, authorization_required, error]
+              description: Background Hub certificate sync/renewal state independent of whether the existing local HTTPS listener is still usable.
         guideUrl:
           type: string
           enum: [/api/v1/guide]

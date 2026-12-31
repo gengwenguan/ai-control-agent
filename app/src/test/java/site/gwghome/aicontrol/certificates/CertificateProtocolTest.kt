@@ -197,6 +197,29 @@ class CertificateProtocolTest {
     private fun candidate(address: String, priority: Int = 0) =
         Ipv6Candidate(InetAddress.getByName(address) as Inet6Address, 64, 0, 0, priority)
 
+    @Test fun publicStateKeepsReadyWhileListenerIsUsableAndBackoffGrowsFast() {
+        assertEquals("ready", CertificateStatusMapper.publicState(listenerActive = true, syncState = "waiting_network"))
+        assertEquals("ready", CertificateStatusMapper.publicState(listenerActive = true, syncState = "error"))
+        assertEquals("waiting_network", CertificateStatusMapper.publicState(listenerActive = false, syncState = "waiting_network"))
+        assertEquals(5L, CertificateStatusMapper.transientRetryDelaySeconds(1))
+        assertEquals(15L, CertificateStatusMapper.transientRetryDelaySeconds(2))
+        assertEquals(30L, CertificateStatusMapper.transientRetryDelaySeconds(3))
+        assertEquals(60L, CertificateStatusMapper.transientRetryDelaySeconds(4))
+        assertEquals(60L, CertificateStatusMapper.transientRetryDelaySeconds(9))
+    }
+
+    @Test fun canonicalDerVersionHashMatchesCrossRepoGoldenVector() {
+        val der = byteArrayOf(0x30, 0x03, 0x01, 0x02, 0x03)
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(ByteBuffer.allocate(4).putInt(der.size).array())
+        digest.update(der)
+        val version = "sha256:" + digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        assertEquals(
+            "sha256:d4fc3efc1a09cba694b25f01205c34e9d4c3565e7737056170c8fefb472f168f",
+            version,
+        )
+    }
+
     private data class Fixture(val key: KeyPair, val chain: List<X509Certificate>, val trust: X509TrustManager)
 
     private fun fixture(expired: Boolean = false): Fixture {

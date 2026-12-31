@@ -1,6 +1,7 @@
 package site.gwghome.aicontrol.capture
 
 import java.io.Closeable
+import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
@@ -129,6 +130,52 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
 
 /** MediaCodec normally emits Annex B; some implementations emit length-prefixed NAL units. */
 object AvcAccessUnit {
+    private val START_CODE_4 = byteArrayOf(0, 0, 0, 1)
+
+    fun copyAccessUnit(buffer: ByteBuffer, prefix: ByteArray = ByteArray(0)): ByteArray {
+        val dup = buffer.duplicate()
+        val remaining = dup.remaining()
+        if (remaining >= 4) {
+            val base = dup.position()
+            val b0 = dup.get(base)
+            val b1 = dup.get(base + 1)
+            val b2 = dup.get(base + 2)
+            val b3 = dup.get(base + 3)
+            val isAnnexB = b0 == 0.toByte() && b1 == 0.toByte() &&
+                (b2 == 1.toByte() || (b2 == 0.toByte() && b3 == 1.toByte()))
+            if (isAnnexB) {
+                val out = ByteArray(prefix.size + remaining)
+                if (prefix.isNotEmpty()) {
+                    System.arraycopy(prefix, 0, out, 0, prefix.size)
+                }
+                dup.get(out, prefix.size, remaining)
+                return out
+            }
+        }
+        // Length-prefixed AVCC fallback: validate and emit Annex-B directly into one stream.
+        val output = java.io.ByteArrayOutputStream(prefix.size + remaining + 16)
+        if (prefix.isNotEmpty()) output.write(prefix)
+        val scratch = ByteArray(minOf(maxOf(remaining, 1), 16 * 1024))
+        val basePos = buffer.position()
+        var offset = 0
+        while (offset + 4 <= remaining) {
+            val length = dup.getInt(basePos + offset)
+            require(length > 0 && length <= remaining - offset - 4) { "Invalid AVC NAL length" }
+            output.write(START_CODE_4)
+            dup.position(basePos + offset + 4)
+            var left = length
+            while (left > 0) {
+                val chunk = minOf(left, scratch.size)
+                dup.get(scratch, 0, chunk)
+                output.write(scratch, 0, chunk)
+                left -= chunk
+            }
+            offset += 4 + length
+        }
+        require(offset == remaining) { "Incomplete AVC access unit" }
+        return output.toByteArray()
+    }
+
     fun annexB(data: ByteArray): ByteArray {
         if (data.size >= 4 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
             (data[2] == 1.toByte() || data[2] == 0.toByte() && data[3] == 1.toByte())) return data

@@ -33,9 +33,19 @@ class ScreenCaptureController(
     private val handler = Handler(thread.looper)
     private val released = AtomicBoolean(false)
     val demand = PhoneCaptureDemand(frameStore, onActivity = { handler.post(::updateCaptureActivity) })
-    val video = VideoStream(
+    private val videoPacer = VideoFramePacer()
+    val video: VideoStream = VideoStream(
         onActivity = { handler.post(::updateCaptureActivity) },
-        onKeyFrame = { handler.post { runCatching { videoEncoder?.requestKeyFrame() } } },
+        onKeyFrame = {
+            handler.post {
+                videoPacer.onKeyFrameRequested(SystemClock.uptimeMillis())
+                runCatching { videoEncoder?.requestKeyFrame() }
+                if (!released.get() && video.active && videoEncoder != null) {
+                    handler.removeCallbacks(renderVideo)
+                    handler.post(renderVideo)
+                }
+            }
+        },
     )
     private var videoEncoder: ScreenVideoEncoder? = null
     val audio = AudioStream(onActivity = { handler.post(::updateCaptureActivity) })
@@ -58,19 +68,30 @@ class ScreenCaptureController(
                 val target = video.encoderBitrate
                 encoder.updateBitrate(target, startedAt)
                 val sampledAtNanos = System.nanoTime()
-                if (texturePending) {
+                val hasNewTexture = texturePending
+                if (hasNewTexture) {
                     texturePending = false
                     encoder.acquireFrame()
                 }
-                if (encoder.admitPicture(target, startedAt)) encoder.render(sampledAtNanos)
-                if (demand.schedule().mode != "on_demand" &&
-                    SystemClock.elapsedRealtime() - lastVideoJpegAt >= frameStore.captureConfig().frameIntervalMs) {
+                if (videoPacer.shouldRender(startedAt, hasNewTexture) && encoder.admitPicture(target, startedAt)) {
+                    encoder.render(sampledAtNanos)
+                    videoPacer.recordRendered(startedAt)
+                }
+                val aiMode = demand.schedule().mode != "on_demand"
+                val jpegIntervalMs = frameStore.captureConfig().frameIntervalMs
+                if (aiMode && SystemClock.elapsedRealtime() - lastVideoJpegAt >= jpegIntervalMs) {
                     encoder.snapshot()?.let { bitmap ->
                         try { publishVideoJpeg(bitmap, info, sampledAtNanos / 1_000) } finally { bitmap.recycle() }
                     }
                 }
+                val maxDelay = if (aiMode) {
+                    (lastVideoJpegAt + jpegIntervalMs - SystemClock.elapsedRealtime())
+                        .coerceAtLeast(VideoFramePacer.ACTIVE_INTERVAL_MS)
+                } else {
+                    VideoFramePacer.IDLE_INTERVAL_MS
+                }
                 // Processing is part of the frame interval, not an extra delay.
-                handler.postAtTime(this, startedAt + 33)
+                handler.postAtTime(this, startedAt + videoPacer.nextDelayMs(startedAt, maxDelay))
             } catch (error: Exception) {
                 stopVideo(error)
             }
@@ -296,9 +317,17 @@ class ScreenCaptureController(
         recycleBitmaps()
         val generation = ++videoGeneration
         texturePending = false
+        videoPacer.reset()
         lastVideoJpegAt = 0L
         val encoder = ScreenVideoEncoder(info.width, info.height, handler,
-            onFrameAvailable = { texturePending = true },
+            onFrameAvailable = {
+                texturePending = true
+                videoPacer.onNewTexture(SystemClock.uptimeMillis())
+                if (!released.get() && video.active && videoEncoder != null) {
+                    handler.removeCallbacks(renderVideo)
+                    handler.post(renderVideo)
+                }
+            },
             onAccessUnit = { timestamp, key, codec, data ->
                 videoEncoder?.let {
                     video.publish(VideoFrame(generation, screenEpoch, info.width, info.height,
