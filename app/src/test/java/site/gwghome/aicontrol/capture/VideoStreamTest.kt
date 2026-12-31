@@ -12,13 +12,14 @@ class VideoStreamTest {
     @Test
     fun relayRateCannotLowerOtherLocalViewersOrOutliveItsSubscription() {
         VideoStream({}, {}).use { stream ->
-            val relay = stream.subscribe {}
-            relay.setRelayBitrate(900_000)
-            assertEquals(900_000, stream.encoderBitrate)
-            relay.setRelayBitrate(480_000)
-            assertEquals(480_000, stream.encoderBitrate)
-            relay.setRelayBitrate(240_000)
-            assertEquals(240_000, stream.encoderBitrate)
+            val relay = stream.subscribe(VideoStream.RELAY_NOMINAL_BITRATE) {}
+            assertEquals(VideoStream.RELAY_NOMINAL_BITRATE, stream.encoderBitrate)
+            relay.setRelayBitrate(600_000)
+            assertEquals(600_000, stream.encoderBitrate)
+            relay.setRelayBitrate(360_000)
+            assertEquals(360_000, stream.encoderBitrate)
+            relay.setRelayBitrate(200_000)
+            assertEquals(200_000, stream.encoderBitrate)
             relay.setRelayBitrate(260_000)
             assertEquals(260_000, stream.encoderBitrate)
             relay.setRelayBitrate(-1)

@@ -153,7 +153,7 @@ internal class MoqHubController(
                 videoQueue = null
                 if (video != null) {
                     val started = runCatching {
-                        val queue = video.subscribe {}
+                        val queue = video.subscribe(VideoStream.RELAY_NOMINAL_BITRATE) {}
                         videoQueue = queue
                         videoSource = video
                         if (!MoqNative.allowVideo(connection, id)) {

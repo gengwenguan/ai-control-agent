@@ -30,10 +30,11 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
     fun requestKeyFrame() = onKeyFrame()
 
     @Synchronized
-    fun subscribe(disconnect: () -> Unit): Subscription {
+    fun subscribe(initialBitrate: Int = NOMINAL_BITRATE, disconnect: () -> Unit): Subscription {
         check(!closed) { "Screen projection stopped" }
         check(subscriberCount < MAX_VIEWERS) { "Too many video viewers" }
-        return Subscription(disconnect).also {
+        val target = if (initialBitrate in ALLOWED_RELAY_BITRATES) initialBitrate else NOMINAL_BITRATE
+        return Subscription(target, disconnect).also {
             clients.add(it)
             onActivity()
             onKeyFrame()
@@ -57,8 +58,11 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
         clients.toList().forEach { it.disconnect(); it.close() }
     }
 
-    inner class Subscription internal constructor(internal val disconnect: () -> Unit) : Closeable {
-        internal var relayBitrate: Int = NOMINAL_BITRATE
+    inner class Subscription internal constructor(
+        initialBitrate: Int,
+        internal val disconnect: () -> Unit,
+    ) : Closeable {
+        internal var relayBitrate: Int = initialBitrate
             private set
 
         internal fun setRelayBitrate(bps: Int) = synchronized(this@VideoStream) {
@@ -124,9 +128,10 @@ class VideoStream(private val onActivity: () -> Unit, private val onKeyFrame: ()
 
     companion object {
         internal const val NOMINAL_BITRATE = 1_500_000
+        internal const val RELAY_NOMINAL_BITRATE = 900_000
         internal const val QUEUE_CAPACITY = 6
         private val ALLOWED_RELAY_BITRATES = setOf(
-            1_500_000, 900_000, 700_000, 480_000, 420_000, 260_000, 240_000, 180_000,
+            1_500_000, 900_000, 700_000, 600_000, 480_000, 420_000, 360_000, 260_000, 240_000, 200_000, 180_000,
         )
         private const val MAX_VIEWERS = 8
     }

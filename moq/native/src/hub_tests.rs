@@ -31,7 +31,7 @@ async fn hub_publishes_datagrams_on_demand_and_keeps_reliable_viewers_active() -
         .options
         .repair
         .context("room video repair")?;
-    assert_eq!(repair.max_age, Duration::from_millis(200));
+    assert_eq!(repair.max_age, Duration::from_millis(350));
     assert_eq!(repair.max_retries.get(), 3);
     assert!(publication.datagram_audio.options.repair.is_none());
     let video = publication.video.clone();

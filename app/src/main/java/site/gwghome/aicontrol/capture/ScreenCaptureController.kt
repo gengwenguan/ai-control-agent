@@ -107,12 +107,7 @@ class ScreenCaptureController(
                         try { publishVideoJpeg(bitmap, info, sampledAtNanos / 1_000) } finally { bitmap.recycle() }
                     }
                 }
-                val maxDelay = if (aiMode) {
-                    (lastVideoJpegAt + jpegIntervalMs - SystemClock.elapsedRealtime())
-                        .coerceAtLeast(VideoFramePacer.ACTIVE_INTERVAL_MS)
-                } else {
-                    VideoFramePacer.IDLE_INTERVAL_MS
-                }
+                val maxDelay = VideoFramePacer.ACTIVE_INTERVAL_MS
                 // Processing is part of the frame interval, not an extra delay.
                 scheduleRenderAt(startedAt + videoPacer.nextDelayMs(startedAt, maxDelay), force = true)
             } catch (error: Exception) {
@@ -397,21 +392,15 @@ class ScreenCaptureController(
         videoPacer.reset()
         lastVideoJpegAt = 0L
         val encoder = ScreenVideoEncoder(info.width, info.height, handler,
-            onFrameAvailable = {
-                val now = SystemClock.uptimeMillis()
-                texturePending = true
-                videoPacer.onNewTexture(now)
-                if (!released.get() && video.active && videoEncoder != null) {
-                    scheduleRenderAt(videoPacer.nextActiveRenderAtMs(now))
-                }
-            },
+            onFrameAvailable = { texturePending = true },
             onAccessUnit = { timestamp, key, codec, data ->
                 videoEncoder?.let {
                     video.publish(VideoFrame(generation, screenEpoch, info.width, info.height,
                         it.width, it.height, codec, timestamp, key, data))
                 }
             },
-            onError = ::stopVideo)
+            onError = ::stopVideo,
+            initialBitrate = video.encoderBitrate)
         videoEncoder = encoder
         virtualDisplay?.surface = null
         ensureVirtualDisplaySize(encoder.width, encoder.height, info.densityDpi)

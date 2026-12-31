@@ -16,7 +16,7 @@ use moq_net::{Timestamp, datagram, frame};
 pub const DATAGRAM_LIMIT: usize = 1000;
 const HEADER: usize = 17;
 const FRAGMENT_DATA: usize = DATAGRAM_LIMIT - HEADER;
-const VIDEO_AGE: Duration = Duration::from_millis(250);
+const VIDEO_AGE: Duration = Duration::from_millis(400);
 const AUDIO_AGE: Duration = Duration::from_millis(120);
 const VIDEO_FRAMES: usize = 16;
 const VIDEO_BYTES: usize = 512 * 1024;
@@ -69,7 +69,7 @@ impl MediaDatagrams {
                 repair: (video && repair).then_some(datagram::RepairOptions {
                     rank: 52,
                     max_retries: NonZeroU8::new(3).unwrap(),
-                    max_age: Duration::from_millis(200),
+                    max_age: Duration::from_millis(350),
                 }),
             },
         }

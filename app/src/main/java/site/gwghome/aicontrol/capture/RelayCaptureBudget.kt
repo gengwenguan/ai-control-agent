@@ -14,17 +14,17 @@ internal class RelayCaptureBudget {
             balance = 0
             lastSubmitted = Long.MIN_VALUE
         }
-        if (target >= VideoStream.NOMINAL_BITRATE) return true
+        if (target >= VideoStream.RELAY_NOMINAL_BITRATE) return true
         refill(nowMs)
         // Mild congestion keeps at least ~15 fps (66 ms); severe congestion falls back to ~10 fps (100 ms).
-        val minGapMs = if (target >= 480_000) 66L else 100L
+        val minGapMs = if (target >= 360_000) 66L else 100L
         if (balance < 0 && lastSubmitted != Long.MIN_VALUE && nowMs - lastSubmitted < minGapMs) return false
         lastSubmitted = nowMs
         return true
     }
 
     fun encoded(bytes: Int, nowMs: Long) {
-        if (target >= VideoStream.NOMINAL_BITRATE) return
+        if (target >= VideoStream.RELAY_NOMINAL_BITRATE) return
         refill(nowMs)
         balance = (balance - bytes.toLong() * 8_000).coerceAtLeast(-target.toLong() * 120)
     }

@@ -20,15 +20,24 @@ class RelayCaptureBudgetTest {
 
     @Test fun mildCongestionKeepsFifteenFpsFloorAndSevereKeepsTenFps() {
         val b = RelayCaptureBudget()
-        assertTrue(b.admit(900_000, 1000))
-        b.encoded(50_000, 1000)
-        assertFalse(b.admit(900_000, 1033))
-        assertTrue(b.admit(900_000, 1066))
+        assertTrue(b.admit(VideoStream.RELAY_NOMINAL_BITRATE, 500))
+        b.encoded(50_000, 500)
+        assertTrue(b.admit(VideoStream.RELAY_NOMINAL_BITRATE, 533))
 
-        assertTrue(b.admit(240_000, 2000))
+        assertTrue(b.admit(600_000, 1000))
+        b.encoded(50_000, 1000)
+        assertFalse(b.admit(600_000, 1033))
+        assertTrue(b.admit(600_000, 1066))
+
+        assertTrue(b.admit(360_000, 1500))
+        b.encoded(50_000, 1500)
+        assertFalse(b.admit(360_000, 1533))
+        assertTrue(b.admit(360_000, 1566))
+
+        assertTrue(b.admit(200_000, 2000))
         b.encoded(50_000, 2000)
-        assertFalse(b.admit(240_000, 2066))
-        assertTrue(b.admit(240_000, 2100))
+        assertFalse(b.admit(200_000, 2066))
+        assertTrue(b.admit(200_000, 2100))
     }
 
     @Test fun inexpensiveFramesContinueAtFullCadenceAndCreditIsBounded() {

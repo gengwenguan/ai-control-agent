@@ -188,7 +188,7 @@ fn expiry_mid_frame_discards_dependent_frames_and_resumes_at_idr() {
     push(&source, now, 1, true, 3000);
     assert_eq!(id(&take(&mut consumer, now)), 1);
     push(&source, now + Duration::from_millis(100), 2, false, 20);
-    let expired = now + Duration::from_millis(250);
+    let expired = now + Duration::from_millis(400);
     assert!(
         consumer
             .poll_at(&kio::Waiter::noop(), 1000, expired)
@@ -405,13 +405,13 @@ fn repair_is_byte_identical_per_fragment_and_has_two_independent_limits() {
         assert!(reader.repair_at(a.timestamp.value(), 1000, born).is_none());
         assert_eq!(
             reader
-                .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(199))
+                .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(349))
                 .unwrap(),
             b
         );
         assert!(
             reader
-                .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(200))
+                .repair_at(b.timestamp.value(), 1000, born + Duration::from_millis(350))
                 .is_none()
         );
         assert_eq!(

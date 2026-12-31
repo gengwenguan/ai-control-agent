@@ -26,7 +26,7 @@ internal data class VideoEncoderProfile(val profile: Int, val level: Int)
 
 internal object ScreenVideoEncoderDefaults {
     const val I_FRAME_INTERVAL_SECONDS = 2
-    const val OPERATING_RATE_FPS = 60
+    const val OPERATING_RATE_FPS = 30
 
     fun candidateProfiles(sdkInt: Int = Build.VERSION.SDK_INT): List<VideoEncoderProfile> =
         if (sdkInt >= 29) {
@@ -59,6 +59,7 @@ internal class ScreenVideoEncoder(
     onFrameAvailable: () -> Unit,
     private val onAccessUnit: (Long, Boolean, String, ByteArray) -> Unit,
     private val onError: (Exception) -> Unit,
+    private val initialBitrate: Int = VideoStream.NOMINAL_BITRATE,
 ) : Closeable {
     private val scale = minOf(1.0, 1280.0 / maxOf(sourceWidth, sourceHeight))
     val width = (((sourceWidth * scale).roundToInt() + 8) / 16 * 16).coerceAtLeast(16)
@@ -152,7 +153,7 @@ internal class ScreenVideoEncoder(
                 for (lowLatency in listOf(true, false)) {
                     val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                         setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, VideoStream.NOMINAL_BITRATE)
+                        setInteger(MediaFormat.KEY_BIT_RATE, initialBitrate)
                         setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, ScreenVideoEncoderDefaults.I_FRAME_INTERVAL_SECONDS)
                         setInteger(MediaFormat.KEY_PROFILE, candidate.profile)
@@ -160,6 +161,10 @@ internal class ScreenVideoEncoder(
                         setInteger(MediaFormat.KEY_LEVEL, candidate.level)
                         if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                         if (lowLatency) {
+                            setInteger(
+                                MediaFormat.KEY_BITRATE_MODE,
+                                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                            )
                             if (Build.VERSION.SDK_INT >= 23) {
                                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                                 setInteger(MediaFormat.KEY_OPERATING_RATE, ScreenVideoEncoderDefaults.OPERATING_RATE_FPS)
@@ -176,6 +181,12 @@ internal class ScreenVideoEncoder(
                         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         inputSurface = codec.createInputSurface()
                         codec.start()
+                        // Android 14+ VQApply may boost VBR bitrate during configure(); re-assert target immediately.
+                        runCatching {
+                            codec.setParameters(Bundle().apply {
+                                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, initialBitrate)
+                            })
+                        }
                         codecStarted = true
                         configured = true
                         break
@@ -293,7 +304,7 @@ internal class ScreenVideoEncoder(
         }
     }
 
-    private var appliedBitrate = VideoStream.NOMINAL_BITRATE
+    private var appliedBitrate = initialBitrate
     private var rejectedBitrate = 0
     private var retryAt = 0L
 
